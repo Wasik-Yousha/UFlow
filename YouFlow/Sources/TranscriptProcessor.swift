@@ -306,6 +306,33 @@ enum CorrectionEngine {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
 
+        // Per-app style: layout and the closing period only, never a word.
+        assert(AppStyle.forApp(bundleID: "com.apple.Terminal") == .terminal)
+        assert(AppStyle.forApp(bundleID: "com.jetbrains.intellij") == .code)
+        assert(AppStyle.forApp(bundleID: "com.tinyspeck.slackmacgap") == .chat)
+        assert(AppStyle.forApp(bundleID: "com.apple.mail") == .standard)
+        assert(AppStyle.forApp(bundleID: nil) == .standard)
+        assert(!AppStyle.terminal.allowsLayout && !AppStyle.code.allowsLayout && AppStyle.chat.allowsLayout)
+        for (style, input, expected) in [
+            (AppStyle.chat, "Sounds good, see you at 6.", "Sounds good, see you at 6"),
+            (.chat, "আমি কালকে আসবো।", "আমি কালকে আসবো"),
+            (.chat, "Are you coming?", "Are you coming?"),
+            (.chat, "Done. Sending it now.", "Done. Sending it now."),
+            (.chat, "Wait for it...", "Wait for it..."),
+            (.chat, "Apples, pears, etc.", "Apples, pears, etc."),
+            (.chat, "She moved to the U.S.", "She moved to the U.S."),
+            (.chat, "Hi team,\n\nThe build is green.", "Hi team,\n\nThe build is green."),
+            (.code, "Rename the variable to user count.", "Rename the variable to user count"),
+            (.terminal, "git status\nthen push.", "git status then push"),
+            (.terminal, "Fix the failing test.", "Fix the failing test"),
+            (.standard, "See you at 6.", "See you at 6."),
+        ] {
+            let got = style.apply(to: input)
+            assert(got == expected, "style \(style): \(input) -> \(got)")
+        }
+        assert(TextCleaner.mightNeedCleanup("There are 3 steps. 1st download the app.", layout: false),
+               "ordinal list still needs pass 1")
+
         // Silence gate: a short word in a long hold is speech; faint hiss and
         // the 120 ms start click on their own are not.
         let gate = SpeechEngine.minimumAudibleSeconds

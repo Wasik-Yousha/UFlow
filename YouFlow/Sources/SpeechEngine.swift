@@ -707,9 +707,10 @@ actor SpeechEngine {
     /// Stops capture, finalizes analyzer input, waits for the stabilized final
     /// transcript, and tears the session down. Returns the final text (possibly
     /// empty — callers decide what to do with that).
-    func stopRecordingAndCollect() async -> String {
+    /// `layout`: whether clean-up may add lists and paragraphs (`AppStyle`).
+    func stopRecordingAndCollect(layout: Bool = true) async -> String {
         let mode = whisperSession?.language ?? activeSession?.language ?? language
-        return await finish(await collectScript(), mode: mode)
+        return await finish(await collectScript(), mode: mode, layout: layout)
     }
 
     /// The transcript in the script it was spoken in (Bangla stays Bangla
@@ -931,10 +932,10 @@ actor SpeechEngine {
     /// Last steps on the spoken-script transcript: fillers out, then the
     /// clean-up model (which works best on Bangla script, before
     /// romanization, and never sees Banglish), then Banglish romanization.
-    private func finish(_ script: String, mode: SpeechLanguage) async -> String {
+    private func finish(_ script: String, mode: SpeechLanguage, layout: Bool = true) async -> String {
         var text = script
         if let cleaner, !text.isEmpty {
-            text = await cleaner.clean(FillerFilter.apply(to: text))
+            text = await cleaner.clean(FillerFilter.apply(to: text), layout: layout)
         }
         return mode == .banglish ? BanglaRomanizer.apply(to: text) : text
     }

@@ -32,7 +32,7 @@ struct TextCleaner: Sendable {
     /// Whisper route writes almost no punctuation), a repeated word, a
     /// correction or restart word, a spoken list or command, or a dictation
     /// long enough to want paragraphs.
-    static func mightNeedCleanup(_ text: String) -> Bool {
+    static func mightNeedCleanup(_ text: String, layout: Bool = true) -> Bool {
         if text.unicodeScalars.contains(where: { (0x0980...0x09FF).contains($0.value) }) { return true }
         guard let last = text.trimmingCharacters(in: .whitespacesAndNewlines).last, ".?!।".contains(last) else { return true }
         let words = text.lowercased().split(whereSeparator: \.isWhitespace)
@@ -48,7 +48,7 @@ struct TextCleaner: Sendable {
         if Self.signals.contains(where: { joined.contains(" \($0) ") }) { return true }
         // Romanized Bangla written by the Whisper route.
         if words.contains(where: { Self.banglishWords.contains($0) }) { return true }
-        return CleanupGuard.needsLayout(text)
+        return layout && CleanupGuard.needsLayout(text)
     }
 
     /// Words and phrases that mean the model has work to do.
@@ -62,10 +62,12 @@ struct TextCleaner: Sendable {
         "mane", "acha", "achcha", "na", "ami", "tumi", "ki", "keno", "ar", "kintu", "tarpor", "bhai", "je",
     ]
 
-    func clean(_ text: String) async -> String {
+    /// `layout`: false where lists and paragraphs don't belong (code editors,
+    /// terminals — see `AppStyle`); the second pass is then never run.
+    func clean(_ text: String, layout: Bool = true) async -> String {
         let words = text.split(whereSeparator: \.isWhitespace).count
         guard words >= Self.minimumWords, llm.isDownloaded else { return text }
-        guard Self.mightNeedCleanup(text) else {
+        guard Self.mightNeedCleanup(text, layout: layout) else {
             Log.speech.info("Clean-up not needed — typed as transcribed")
             return text
         }
@@ -83,7 +85,7 @@ struct TextCleaner: Sendable {
         let raw = CleanupPrompts.pass1Output(pass1)
 
         var layoutRaw: String?
-        if let request = CleanupGuard.layoutRequest(spoken: text, cleanRaw: raw) {
+        if layout, let request = CleanupGuard.layoutRequest(spoken: text, cleanRaw: raw) {
             let left = budget - (ContinuousClock.now - started)
             if left > .milliseconds(200),
                let pass2 = await llm.generate(system: CleanupPrompts.layoutSystem,
@@ -98,6 +100,76 @@ struct TextCleaner: Sendable {
         Log.speech.info("Clean-up done in \(String(describing: elapsed), privacy: .public)\(layoutRaw == nil ? "" : " (with layout)", privacy: .public)")
         return final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : final
     }
+}
+
+/// How the text should look in the app it lands in, decided from the app that
+/// was in front when the dictation began. Never changes a word: only layout
+/// (lists, paragraphs, line breaks) and the closing period. Mail, notes, docs
+/// and any app not listed here get the text exactly as cleaned.
+enum AppStyle: String, Sendable, Equatable {
+    case standard
+    /// One-line messages lose the closing period, as people type them.
+    case chat
+    /// No lists or paragraphs, and no closing period on a one-liner.
+    case code
+    /// As `code`, and never a line break: in a shell without bracketed paste
+    /// a pasted newline runs whatever came before it.
+    case terminal
+
+    static func forApp(bundleID: String?) -> AppStyle {
+        guard let id = bundleID else { return .standard }
+        if terminals.contains(id) { return .terminal }
+        if editors.contains(id) || id.hasPrefix("com.jetbrains.") { return .code }
+        if chats.contains(id) { return .chat }
+        return .standard
+    }
+
+    /// Whether the clean-up may lay the text out as lists and paragraphs.
+    var allowsLayout: Bool { self == .standard || self == .chat }
+
+    func apply(to text: String) -> String {
+        guard self != .standard else { return text }
+        var out = text
+        if self == .terminal {
+            out = out.replacingOccurrences(of: #"[ \t]*\n\s*"#, with: " ", options: .regularExpression)
+        }
+        return Self.droppingClosingPeriod(out)
+    }
+
+    /// "Sounds good." → "Sounds good", for a single sentence on a single line.
+    /// Kept: questions and exclamations, ellipses, abbreviations ("etc.",
+    /// "U.S."), and anything with more than one sentence or line.
+    static func droppingClosingPeriod(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last, last == "." || last == "।", !trimmed.contains("\n") else { return text }
+        let body = trimmed.dropLast()
+        guard let before = body.last, before.isLetter || before.isNumber else { return text }
+        // Another sentence end inside means more than one sentence.
+        if body.range(of: #"[.!?।]\s"#, options: .regularExpression) != nil { return text }
+        let lastWord = body.split(separator: " ").last.map(String.init) ?? ""
+        if lastWord.contains(".") || abbreviations.contains(lastWord.lowercased()) { return text }
+        return String(body)
+    }
+
+    private static let abbreviations: Set<String> = [
+        "etc", "vs", "inc", "ltd", "co", "jr", "sr", "dr", "mr", "mrs", "ms", "st", "approx", "no",
+    ]
+
+    private static let terminals: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+        "dev.warp.Warp", "net.kovidgoyal.kitty", "org.alacritty", "io.alacritty", "com.github.wez.wezterm",
+        "co.zeit.hyper",
+    ]
+    private static let editors: Set<String> = [
+        "com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92",
+        "com.exafunction.windsurf", "dev.zed.Zed", "dev.zed.Zed-Preview", "com.apple.dt.Xcode",
+        "com.sublimetext.4", "com.sublimetext.3", "com.panic.Nova", "com.google.android.studio",
+    ]
+    private static let chats: Set<String> = [
+        "com.tinyspeck.slackmacgap", "net.whatsapp.WhatsApp", "com.apple.MobileSMS", "com.hnc.Discord",
+        "ru.keepcoder.Telegram", "org.telegram.desktop", "com.facebook.archon", "com.microsoft.teams2",
+        "com.microsoft.teams", "org.whispersystems.signal-desktop",
+    ]
 }
 
 /// The clean-up model for this Mac, as Settings shows it.

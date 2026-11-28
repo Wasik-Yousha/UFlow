@@ -530,6 +530,7 @@ final class AppSettings: ObservableObject {
         static let launchAtLogin = "ui.launchAtLogin"
         static let learnFromCorrections = "dictionary.learnFromCorrections"
         static let cleanupEnabled = "cleanup.enabled"
+        static let formatForApp = "cleanup.formatForApp"
     }
 
     private let defaults = UserDefaults.standard
@@ -564,6 +565,12 @@ final class AppSettings: ObservableObject {
     /// default, but it does nothing until the model is downloaded in Settings.
     @Published var cleanupEnabled: Bool {
         didSet { defaults.set(cleanupEnabled, forKey: Key.cleanupEnabled) }
+    }
+
+    /// Layout and the closing period follow the app the text lands in
+    /// (`AppStyle`). On by default; works with or without the clean-up model.
+    @Published var formatForApp: Bool {
+        didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
     }
 
     @Published var appearance: AppearancePreference {
@@ -602,6 +609,7 @@ final class AppSettings: ObservableObject {
         showMenuBarItem = defaults.object(forKey: Key.menuBar) as? Bool ?? true
         learnFromCorrections = defaults.object(forKey: Key.learnFromCorrections) as? Bool ?? false
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
+        formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system

@@ -203,6 +203,14 @@ private struct CleanupSection: View {
             ))
             .disabled(!cleanup.isReady)
 
+            Toggle("Format for the app I'm in", isOn: Binding(
+                get: { app.settings.formatForApp },
+                set: { app.settings.formatForApp = $0 }
+            ))
+            Text("In code editors and terminals: no lists or paragraphs, and no period after a one-liner. Terminals also get no line breaks, so a paste can't run a command. In chat apps a one-line message has no closing period. Mail, notes and everything else are unchanged. Your words are never changed.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
             if cleanup.choices.count > 1 {
                 Picker("Model", selection: Binding(
                     get: { cleanup.model },

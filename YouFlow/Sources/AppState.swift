@@ -626,7 +626,11 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
             state = .transcribing
             if origin == .hotkey { hud.showTranscribing() }
-            let rawText = await engine.stopRecordingAndCollect()
+            // Shaped for the app the text goes into; the window's own
+            // recordings (no origin app) are kept as cleaned.
+            let style = settings.formatForApp ? AppStyle.forApp(bundleID: originApp?.bundleIdentifier) : .standard
+            if style != .standard { Log.app.info("Formatting for app: \(style.rawValue, privacy: .public)") }
+            let rawText = await engine.stopRecordingAndCollect(layout: style.allowsLayout)
             hud.hide()
 
             // Fillers ("um", "uh", "ah") go first, so the dictionary sees the
@@ -638,9 +642,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
             // stray one — from the engine or a dictionary replacement — can
             // never do something clever to whatever the transcript lands in,
             // a terminal emulator most notably.
-            let finalText = String(correctedText.unicodeScalars.filter {
+            let finalText = style.apply(to: String(correctedText.unicodeScalars.filter {
                 $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0)
-            })
+            }))
 
             guard !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 // Empty dictation: touch nothing, return to ready.
