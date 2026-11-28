@@ -98,20 +98,23 @@ private struct DictionaryRow: View {
             Text(entry.kind.label)
                 .tokType(Tok.T.micro)
                 .foregroundStyle(Tok.C.textSecondary)
-                .frame(width: 34, alignment: .leading)
+                .frame(width: 58, alignment: .leading)
 
             HStack(spacing: Tok.S.s8) {
                 Text(entry.match)
                     .tokType(Tok.T.term)
-                    .foregroundStyle(entry.kind == .fix ? Tok.C.textSecondary : Tok.C.textPrimary)
+                    .foregroundStyle(entry.kind == .term ? Tok.C.textPrimary : Tok.C.textSecondary)
 
-                if entry.kind == .fix {
-                    Image(systemName: "arrow.right")
+                if entry.kind != .term {
+                    Image(systemName: entry.kind == .shortcut ? "text.insert" : "arrow.right")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(Tok.C.textTertiary)
-                    Text(entry.replacement)
+                    // A multi-line shortcut shows on one line, breaks as ↵.
+                    Text(entry.replacement.replacingOccurrences(of: "\n", with: " \u{21B5} "))
                         .tokType(Tok.T.term)
                         .foregroundStyle(Tok.C.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
             .opacity(entry.isEnabled ? 1 : 0.5)
@@ -266,7 +269,7 @@ private struct EntryEditor: View {
         self.commit = commit
         _kind = State(initialValue: entry?.kind ?? .term)
         _match = State(initialValue: entry?.match ?? "")
-        _replacement = State(initialValue: entry.map { $0.kind == .fix ? $0.replacement : "" } ?? "")
+        _replacement = State(initialValue: entry.map { $0.kind != .term ? $0.replacement : "" } ?? "")
     }
 
     private var risk: DictionaryEntry.Risk? {
@@ -276,7 +279,7 @@ private struct EntryEditor: View {
     private var canSave: Bool {
         let source = match.trimmingCharacters(in: .whitespaces)
         guard !source.isEmpty else { return false }
-        if kind == .fix { return !replacement.trimmingCharacters(in: .whitespaces).isEmpty }
+        if kind != .term { return !replacement.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         return true
     }
 
@@ -289,6 +292,7 @@ private struct EntryEditor: View {
             Picker("", selection: $kind) {
                 Text("Word or phrase").tag(DictionaryEntry.Kind.term)
                 Text("Correction").tag(DictionaryEntry.Kind.fix)
+                Text("Shortcut").tag(DictionaryEntry.Kind.shortcut)
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -296,18 +300,23 @@ private struct EntryEditor: View {
 
             VStack(alignment: .leading, spacing: Tok.S.s8) {
                 Field(
-                    label: kind == .term ? "Word or phrase" : "When you hear",
-                    placeholder: kind == .term ? "Anthropic" : "cloud code",
+                    label: kind == .term ? "Word or phrase" : kind == .fix ? "When you hear" : "When you say",
+                    placeholder: kind == .term ? "Anthropic" : kind == .fix ? "cloud code" : "my email",
                     text: $match
                 )
                 if kind == .fix {
                     Field(label: "Write", placeholder: "Claude Code", text: $replacement)
                 }
+                if kind == .shortcut {
+                    Field(label: "Type", placeholder: "me@example.com", text: $replacement, lines: 4)
+                }
             }
 
             Text(kind == .term
                  ? "Fed to the speech engine as a hint, and its spelling is enforced afterwards."
-                 : "Matched whole-word and case-insensitively. Spaces, hyphens or nothing at all between the words all count.")
+                 : kind == .fix
+                 ? "Matched whole-word and case-insensitively. Spaces, hyphens or nothing at all between the words all count."
+                 : "Say the phrase anywhere in a dictation and UFlow types this instead — an email address, a signature, an address over several lines. Pick a phrase you wouldn't say by accident.")
                 .tokType(Tok.T.caption)
                 .foregroundStyle(Tok.C.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -346,7 +355,8 @@ private struct EntryEditor: View {
 
     private func save() {
         let source = match.trimmingCharacters(in: .whitespaces)
-        let target = kind == .fix ? replacement.trimmingCharacters(in: .whitespaces) : source
+        let target = kind == .fix ? replacement.trimmingCharacters(in: .whitespaces)
+            : kind == .shortcut ? replacement.trimmingCharacters(in: .whitespacesAndNewlines) : source
         SoundKit.play(.add)
         commit(
             DictionaryEntry(
@@ -365,18 +375,22 @@ private struct Field: View {
     let label: String
     let placeholder: String
     @Binding var text: String
+    /// More than one: a multi-line field (Return starts a new line).
+    var lines: Int = 1
 
     var body: some View {
         VStack(alignment: .leading, spacing: Tok.S.s4) {
             Text(label)
                 .tokType(Tok.T.micro)
                 .foregroundStyle(Tok.C.textSecondary)
-            TextField(placeholder, text: $text)
+            TextField(placeholder, text: $text, axis: lines > 1 ? .vertical : .horizontal)
+                .lineLimit(lines > 1 ? 2...lines : 1...1)
                 .textFieldStyle(.plain)
                 .tokType(Tok.T.body)
                 .foregroundStyle(Tok.C.textPrimary)
                 .padding(.horizontal, Tok.S.s8)
-                .frame(height: Tok.L.searchHeight)
+                .padding(.vertical, lines > 1 ? Tok.S.s8 : 0)
+                .frame(minHeight: Tok.L.searchHeight)
                 .background(Tok.C.field, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
                 .emboss(Tok.R.panel, inset: true)
         }

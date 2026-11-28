@@ -190,6 +190,17 @@ enum CorrectionEngine {
         assert(readBack[1].kind == .fix && readBack[1].match == "cloud code"
                && readBack[1].replacement == "Claude Code")
         assert(readBack[2].match == "Supabase" && !readBack[2].isEnabled, "disabled flag lost")
+        // Voice shortcuts: "@said => typed", \n for a new line, round trip
+        // through the file, expand in place, never biased.
+        let shortcutFile = DictionaryStore.serialize([
+            DictionaryEntry(kind: .shortcut, match: "my address", replacement: "12 Lake Road\nDhaka 1212"),
+        ])
+        let shortcut = DictionaryStore.parse(shortcutFile)
+        assert(shortcut.count == 1 && shortcut[0].kind == .shortcut && shortcut[0].match == "my address"
+               && shortcut[0].replacement == "12 Lake Road\nDhaka 1212", "shortcut round trip")
+        assert(DictionaryStore.parse("@sig => Best,\\nYousha").first?.replacement == "Best,\nYousha")
+        assert(apply(build(from: shortcut), to: "Send it to my address please").text
+               == "Send it to 12 Lake Road\nDhaka 1212 please", "shortcut did not expand")
         // "->" is accepted as well as "=>", because people type it.
         assert(DictionaryStore.parse("vercell -> Vercel").first?.replacement == "Vercel")
 

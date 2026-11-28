@@ -44,10 +44,19 @@ enum Store {
 ///   It is fed to the engine as bias, and it also normalises its own spelling
 ///   afterwards (so "anthropic" and "Anthropic" both land as "Anthropic").
 /// - `.fix` is a correction pair: when you hear X, write Y.
+/// - `.shortcut` is a voice shortcut: say a phrase, get saved text (an email
+///   address, a signature, an address over several lines). Never fed to the
+///   engine as bias — the expansion isn't something anyone says.
 struct DictionaryEntry: Identifiable, Hashable, Codable {
     enum Kind: String, Codable, CaseIterable {
-        case term, fix
-        var label: String { self == .term ? "TERM" : "FIX" }
+        case term, fix, shortcut
+        var label: String {
+            switch self {
+            case .term: return "TERM"
+            case .fix: return "FIX"
+            case .shortcut: return "SHORTCUT"
+            }
+        }
     }
 
     var id = UUID()
@@ -104,7 +113,7 @@ extension DictionaryEntry {
         let target = (kind == .term ? source : replacement).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else { return nil }
 
-        if kind == .fix, source.compare(target, options: .caseInsensitive) == .orderedSame {
+        if kind != .term, source.compare(target, options: .caseInsensitive) == .orderedSame {
             return .noop
         }
         if source.count < 3 { return .tooShort }
@@ -188,7 +197,7 @@ final class DictionaryStore: ObservableObject {
     func biasTerms(limit: Int = 40) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
-        for entry in entries where entry.isEnabled {
+        for entry in entries where entry.isEnabled && entry.kind != .shortcut {
             let term = entry.biasTerm.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !term.isEmpty, seen.insert(term.lowercased()).inserted else { continue }
             out.append(term)
@@ -239,6 +248,8 @@ final class DictionaryStore: ObservableObject {
     # One entry per line.
     #   A word or phrase to recognise:   Anthropic
     #   A correction, heard => written:  cloud code => Claude Code
+    #   A voice shortcut, @said => typed: @my email => me@example.com
+    #     (\\n in a shortcut starts a new line: @my address => 12 Road\\nDhaka)
     #
     # Matching is whole-word and case-insensitive, and the words of a phrase may
     # be joined by spaces, hyphens or nothing at all — "cloud code" also catches
@@ -256,6 +267,9 @@ final class DictionaryStore: ObservableObject {
             switch entry.kind {
             case .term: out += "\(prefix)\(entry.match)\n"
             case .fix:  out += "\(prefix)\(entry.match) => \(entry.replacement)\n"
+            case .shortcut:
+                let typed = entry.replacement.replacingOccurrences(of: "\n", with: "\\n")
+                out += "\(prefix)@\(entry.match) => \(typed)\n"
             }
         }
         return out
@@ -280,6 +294,13 @@ final class DictionaryStore: ObservableObject {
                 let from = parts[0].trimmingCharacters(in: .whitespaces)
                 let to = parts.dropFirst().joined(separator: arrow).trimmingCharacters(in: .whitespaces)
                 guard !from.isEmpty, !to.isEmpty else { return nil }
+                if from.hasPrefix("@") {
+                    let said = String(from.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    guard !said.isEmpty else { return nil }
+                    return DictionaryEntry(kind: .shortcut, match: said,
+                                           replacement: to.replacingOccurrences(of: "\\n", with: "\n"),
+                                           isEnabled: enabled)
+                }
                 return DictionaryEntry(kind: .fix, match: from, replacement: to, isEnabled: enabled)
             }
             return DictionaryEntry(kind: .term, match: line, isEnabled: enabled)
