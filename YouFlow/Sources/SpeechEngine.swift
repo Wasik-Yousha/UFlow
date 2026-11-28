@@ -317,6 +317,8 @@ actor SpeechEngine {
         let collector: SampleCollector?
         /// The mode at key-down; a switch mid-recording applies to the next one.
         let language: SpeechLanguage
+        /// Long Bangla dictations: Whisper already working on earlier pauses.
+        let chunker: WhisperChunker?
     }
 
     // Preparation results (launch time).
@@ -341,6 +343,17 @@ actor SpeechEngine {
         let capture: MicCapture
         let collector: SampleCollector
         let language: SpeechLanguage
+        let chunker: WhisperChunker?
+    }
+
+    /// Bangla modes: transcribe what was said before each pause while the
+    /// user keeps talking (Settings → Language). On by default.
+    private var chunkWhileTalking = true
+
+    func setChunkWhileTalking(_ enabled: Bool) { chunkWhileTalking = enabled }
+
+    private func makeChunker(for collector: SampleCollector, mode: SpeechLanguage) -> WhisperChunker? {
+        chunkWhileTalking ? WhisperChunker(engine: whisperEngine(for: mode), collector: collector) : nil
     }
 
     /// The microphone, started at key-down before the hold is confirmed, so
@@ -703,7 +716,8 @@ actor SpeechEngine {
             startedAt: ContinuousClock.now,
             yielded: counter,
             collector: collector,
-            language: language
+            language: language,
+            chunker: collector.flatMap { makeChunker(for: $0, mode: language) }
         )
         Log.speech.info("Recording started")
     }
@@ -792,7 +806,8 @@ actor SpeechEngine {
         let mode = session.language
         let cue = cueRanges(in: session.capture)
         cues = []
-        let whisperTask = Task { await self.transcribeWhisper(samples, mode: mode, ignoring: cue) }
+        let chunker = session.chunker
+        let whisperTask = Task { await self.transcribeWhisper(samples, chunker: chunker, mode: mode, ignoring: cue) }
         return await pick(english: await finishApple(session), whisper: whisperTask, samples: samples, mode: mode)
     }
 
@@ -1048,12 +1063,14 @@ actor SpeechEngine {
     func cancelSession() async {
         if let session = whisperSession {
             session.capture.stop()
+            session.chunker?.cancel()
             whisperSession = nil
             Log.speech.info("Session cancelled")
             return
         }
         guard let session = activeSession else { return }
         session.capture.stop()
+        session.chunker?.cancel()
         await session.recognizer.cancel()
         activeSession = nil
         Log.speech.info("Session cancelled")
@@ -1077,7 +1094,8 @@ actor SpeechEngine {
                   let channel = output.floatChannelData?[0] else { return }
             collector.append(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
         }
-        whisperSession = WhisperSession(capture: capture, collector: collector, language: language)
+        whisperSession = WhisperSession(capture: capture, collector: collector, language: language,
+                                        chunker: makeChunker(for: collector, mode: language))
         Log.speech.info("Recording started")
     }
 
@@ -1142,8 +1160,32 @@ actor SpeechEngine {
         whisperSession = nil
         let cue = cueRanges(in: session.capture)
         cues = []
-        let heard = await transcribeWhisper(session.collector.drain(), mode: session.language, ignoring: cue)
+        let heard = await transcribeWhisper(session.collector.drain(), chunker: session.chunker,
+                                            mode: session.language, ignoring: cue)
         return route(heard: heard, english: AppleTranscript(), mode: session.language)
+    }
+
+    /// The chunked path: the pieces Whisper already wrote while the user
+    /// talked, plus the stretch after the last cut. No cut made (a short
+    /// dictation, or no pause yet) → exactly the one-shot path.
+    private func transcribeWhisper(_ samples: [Float], chunker: WhisperChunker?, mode: SpeechLanguage,
+                                   ignoring cue: [Range<Int>]) async -> String {
+        guard let chunker else { return await transcribeWhisper(samples, mode: mode, ignoring: cue) }
+        return await withTaskCancellationHandler {
+            let (parts, committed) = await chunker.finish()
+            guard committed > 0, committed < samples.count else {
+                return await transcribeWhisper(samples, mode: mode, ignoring: cue)
+            }
+            Log.speech.info("Whisper wrote \(parts.count, privacy: .public) piece(s) while recording; decoding the last \(samples.count - committed, privacy: .public) samples")
+            let shifted = cue.compactMap { range -> Range<Int>? in
+                let lower = range.lowerBound - committed, upper = range.upperBound - committed
+                return upper > 0 ? max(0, lower)..<upper : nil
+            }
+            let last = await transcribeWhisper(Array(samples[committed...]), mode: mode, ignoring: shifted)
+            return (parts + [last]).filter { !$0.isEmpty }.joined(separator: " ")
+        } onCancel: {
+            chunker.cancel()
+        }
     }
 
     /// Whisper's raw transcript of one recording, or "" for silence.
@@ -1564,6 +1606,108 @@ final class SampleCollector: @unchecked Sendable {
         defer { lock.unlock() }
         return samples
     }
+
+    var count: Int { lock.withLock { samples.count } }
+
+    /// A copy of part of the recording so far (the chunker's look at it).
+    func slice(from start: Int) -> [Float] {
+        lock.withLock { start < samples.count ? Array(samples[start...]) : [] }
+    }
+}
+
+/// Long Bangla dictations: while the user keeps talking, Whisper starts on
+/// what was said before each pause, so letting go only waits for the last
+/// stretch instead of the whole thing (a 40 s dictation used to wait for a
+/// 40 s decode). Same model and memory — it just starts sooner. Nothing is
+/// cut before `minChunk` seconds, so short dictations decode exactly as
+/// before, and only ever at a pause, so no word is split.
+final class WhisperChunker: @unchecked Sendable {
+    /// ponytail: seconds of audio before a cut is considered. Shorter pieces
+    /// give Whisper less context and cost accuracy.
+    static let minChunk = 10.0
+    /// Quiet this long, between words, is where a cut goes.
+    static let pause = 0.4
+
+    private let engine: WhisperEngine
+    private let collector: SampleCollector
+    private let lock = NSLock()
+    private var parts: [String] = []
+    private var committed = 0
+    private var stopping = false
+    private var loop: Task<Void, Never>?
+
+    init(engine: WhisperEngine, collector: SampleCollector) {
+        self.engine = engine
+        self.collector = collector
+        loop = Task.detached(priority: .utility) { [weak self] in
+            while true {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled, !self.lock.withLock({ self.stopping }) else { return }
+                await self.cutAtPause()
+            }
+        }
+    }
+
+    /// Recording over: lets a piece in progress finish, starts no new one.
+    func finish() async -> (parts: [String], committed: Int) {
+        lock.withLock { stopping = true }
+        await loop?.value
+        return lock.withLock { (parts, committed) }
+    }
+
+    /// Dictation discarded: stop now, including a piece mid-decode.
+    func cancel() {
+        lock.withLock { stopping = true }
+        loop?.cancel()
+    }
+
+    private func cutAtPause() async {
+        let start = lock.withLock { committed }
+        let rate = WhisperEngine.sampleRate
+        guard Double(collector.count - start) / rate >= Self.minChunk else { return }
+        let pending = collector.slice(from: start)
+        guard let cut = Self.lastPause(in: pending, notBefore: Int(Self.minChunk * rate)) else { return }
+        let piece = Array(pending[..<cut])
+        // A long silent hold must not become Whisper's invented "Thank you".
+        let audible = SpeechEngine.audibleSeconds(piece) >= 0.3
+        let text = audible ? await engine.transcribe(piece) : ""
+        guard !Task.isCancelled else { return }
+        lock.withLock {
+            if !text.isEmpty { parts.append(text) }
+            committed = start + cut
+        }
+        Log.speech.info("Whisper piece \(String(format: "%.1f", Double(cut) / rate), privacy: .public) s decoded while recording")
+    }
+
+    /// The middle of the latest pause at or after `notBefore` (sample index),
+    /// nil when there is none. A pause is `pause` seconds of 20 ms slices
+    /// much quieter than the speech around them — relative, so a noisy room
+    /// still has pauses.
+    static func lastPause(in samples: [Float], notBefore: Int, sampleRate: Double = WhisperEngine.sampleRate) -> Int? {
+        let window = Int(sampleRate * 0.02)
+        guard window > 0, samples.count > notBefore + window else { return nil }
+        let rms: [Float] = stride(from: 0, to: samples.count - window + 1, by: window).map { start in
+            let chunk = samples[start..<start + window]
+            return (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+        }
+        let loud = rms.sorted()[rms.count * 3 / 4]
+        let quiet = max(0.0036, loud * 0.12)
+        let needed = Int(Self.pause / 0.02)
+        var run = 0
+        for i in stride(from: rms.count - 1, through: 0, by: -1) {
+            if rms[i] < quiet {
+                run += 1
+                // The run's earlier end reached: a full pause, far enough in.
+                if run >= needed, (i + run / 2) * window >= notBefore, i == 0 || rms[i - 1] >= quiet {
+                    return (i + run / 2) * window
+                }
+            } else {
+                if run >= needed, (i + 1 + run / 2) * window >= notBefore { return (i + 1 + run / 2) * window }
+                run = 0
+            }
+        }
+        return nil
+    }
 }
 
 extension SpeechEngine {
@@ -1689,3 +1833,39 @@ extension SpeechEngine {
                                words: accumulator.words(), spans: accumulator.spans())
     }
 }
+
+#if DEBUG
+extension SpeechEngine {
+    /// `--chunk-sim <file>`: feeds a recording into a collector at real
+    /// speed, as the microphone would, with the chunker running, then
+    /// "releases" and reports how long the text took after the end —
+    /// chunked and one-shot — so the gain can be measured without a mic.
+    func simulateChunking(file url: URL) async throws -> (chunked: String, chunkedWait: Duration,
+                                                          oneShot: String, oneShotWait: Duration) {
+        let file = try AVAudioFile(forReading: url)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
+                                       channels: 1, interleaved: false) else { throw SpeechEngineError.unreadableFile(url.lastPathComponent) }
+        try file.read(into: pcm)
+        let converter = pcm.format == mono ? nil : AVAudioConverter(from: pcm.format, to: mono)
+        let samples = Self.converted(pcm, with: converter, to: mono).flatMap { b in
+            b.floatChannelData.map { Array(UnsafeBufferPointer(start: $0[0], count: Int(b.frameLength))) }
+        } ?? []
+        let engine = whisperEngine(for: language)
+        engine.preload()
+        let collector = SampleCollector()
+        let chunker = WhisperChunker(engine: engine, collector: collector)
+        let step = Int(WhisperEngine.sampleRate / 10)
+        for start in stride(from: 0, to: samples.count, by: step) {
+            samples[start..<min(start + step, samples.count)].withUnsafeBufferPointer { collector.append($0) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let released = ContinuousClock.now
+        let chunked = await transcribeWhisper(samples, chunker: chunker, mode: language, ignoring: [])
+        let chunkedWait = ContinuousClock.now - released
+        let again = ContinuousClock.now
+        let oneShot = await transcribeWhisper(samples, mode: language)
+        return (chunked, chunkedWait, oneShot, ContinuousClock.now - again)
+    }
+}
+#endif

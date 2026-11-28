@@ -97,6 +97,13 @@ struct SettingsView: View {
                     Text(app.engineDetailText)
                         .font(.callout)
                         .foregroundStyle(Tok.C.accent)
+                    Toggle("Transcribe long dictations while I talk", isOn: Binding(
+                        get: { app.settings.chunkWhileTalking },
+                        set: { app.settings.chunkWhileTalking = $0 }
+                    ))
+                    Text("After 10 seconds, Bangla is transcribed at each pause while you keep talking, so letting go only waits for the last few seconds. Same model, no extra memory; uses a little more battery while you talk.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
 
                 Picker("Model", selection: Binding(

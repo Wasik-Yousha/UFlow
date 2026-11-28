@@ -87,6 +87,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        if let flag = CommandLine.arguments.firstIndex(of: "--chunk-sim"), flag + 2 < CommandLine.arguments.count {
+            let args = CommandLine.arguments
+            Task {
+                let engine = SpeechEngine()
+                if let mode = SpeechLanguage(rawValue: args[flag + 1]) { await engine.setLanguage(mode) }
+                do {
+                    try await engine.prepare()
+                    let r = try await engine.simulateChunking(file: URL(filePath: args[flag + 2]))
+                    print("CHUNKED\t\(r.chunkedWait)\t\(r.chunked)")
+                    print("ONESHOT\t\(r.oneShotWait)\t\(r.oneShot)")
+                } catch { print("ERROR \(error.localizedDescription)") }
+                fflush(stdout)
+                NSApp.terminate(nil)
+            }
+            return
+        }
         if let flag = CommandLine.arguments.firstIndex(of: "--transcribe") {
             FileTranscription.run(Array(CommandLine.arguments[(flag + 1)...]))
             return

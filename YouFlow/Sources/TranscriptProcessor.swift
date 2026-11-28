@@ -317,6 +317,17 @@ enum CorrectionEngine {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
 
+        // Chunker: cut in the middle of a real pause, never before minChunk,
+        // never inside speech.
+        let rate = 16_000
+        func tone(_ seconds: Double) -> [Float] { (0..<Int(seconds * Double(rate))).map { 0.05 * sin(Float($0) * 0.3) } }
+        let speech = tone(11) + [Float](repeating: 0.0005, count: rate * 6 / 10) + tone(3)
+        let cut = WhisperChunker.lastPause(in: speech, notBefore: rate * 10)
+        assert(cut.map { $0 > rate * 11 && $0 < rate * 116 / 10 } == true, "pause not found: \(String(describing: cut))")
+        assert(WhisperChunker.lastPause(in: tone(14), notBefore: rate * 10) == nil, "cut inside speech")
+        let early = tone(4) + [Float](repeating: 0.0005, count: rate) + tone(8)
+        assert(WhisperChunker.lastPause(in: early, notBefore: rate * 10) == nil, "cut before minChunk")
+
         // Phantom phrases go only when Whisper doubted there was speech.
         assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.6) == "", "phantom kept")
         assert(WhisperOutputFilter.apply(to: "ধন্যবাদ।", prompt: "", noSpeech: 0.4) == "", "Bangla phantom kept")

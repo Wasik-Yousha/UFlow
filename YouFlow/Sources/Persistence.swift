@@ -556,6 +556,7 @@ final class AppSettings: ObservableObject {
         static let cleanupEnabled = "cleanup.enabled"
         static let formatForApp = "cleanup.formatForApp"
         static let checkForUpdates = "ui.checkForUpdates"
+        static let chunkWhileTalking = "engine.chunkWhileTalking"
     }
 
     private let defaults = UserDefaults.standard
@@ -596,6 +597,11 @@ final class AppSettings: ObservableObject {
     /// (`AppStyle`). On by default; works with or without the clean-up model.
     @Published var formatForApp: Bool {
         didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
+    }
+
+    /// Bangla modes: Whisper starts on long dictations at each pause.
+    @Published var chunkWhileTalking: Bool {
+        didSet { defaults.set(chunkWhileTalking, forKey: Key.chunkWhileTalking) }
     }
 
     /// Once a day, an anonymous request to GitHub for the latest release.
@@ -641,6 +647,7 @@ final class AppSettings: ObservableObject {
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
         formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
         checkForUpdates = defaults.object(forKey: Key.checkForUpdates) as? Bool ?? true
+        chunkWhileTalking = defaults.object(forKey: Key.chunkWhileTalking) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system
