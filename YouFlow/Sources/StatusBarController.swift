@@ -20,6 +20,8 @@ protocol StatusInfoProvider: AnyObject {
     func pasteLastDictationRequested()
     /// A newer release on GitHub, if the update check found one.
     var availableUpdate: UpdateChecker.Release? { get }
+    /// Opens the file picker for a voice note.
+    func transcribeFileRequested()
 }
 
 /// Owns the NSStatusItem: a small mic glyph plus the status menu described in
@@ -114,6 +116,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         pasteLast.isEnabled = provider.canPasteLastDictation
         menu.addItem(pasteLast)
 
+        let voiceNote = NSMenuItem(title: "Transcribe Voice Note…", action: #selector(voiceNoteClicked), keyEquivalent: "")
+        voiceNote.target = self
+        voiceNote.image = NSImage(systemSymbolName: "waveform.badge.plus", accessibilityDescription: nil)
+        menu.addItem(voiceNote)
+
         // One click from any app: the language is the setting people change
         // most, so it sits right under the status line.
         menu.addItem(.separator())
@@ -167,6 +174,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     // MARK: - Actions
 
     /// Brings the main window forward, creating it again if it was closed.
+    @objc private func voiceNoteClicked() {
+        provider?.transcribeFileRequested()
+    }
+
     /// The release page: notes, the .dmg, and the one-line installer.
     @objc private func updateClicked(_ sender: NSMenuItem) {
         guard let page = sender.representedObject as? URL else { return }

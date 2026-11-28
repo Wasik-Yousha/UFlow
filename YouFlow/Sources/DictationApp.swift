@@ -189,6 +189,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Finder → Open With → UFlow, or a file dropped on the app icon.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        showMainWindows()
+        NotificationCenter.default.post(name: .showTranscriptions, object: nil)
+        AppState.shared.transcribeFiles(urls)
+    }
+
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
         true
     }

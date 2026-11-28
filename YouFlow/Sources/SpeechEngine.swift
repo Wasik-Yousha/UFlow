@@ -176,6 +176,8 @@ enum SpeechEngineError: LocalizedError {
     case audioStartFailed(String)
     case analysisFailed(String)
     case speechPermissionDenied
+    case unreadableFile(String)
+    case fileTooLong(Int)
 
     var errorDescription: String? {
         switch self {
@@ -187,6 +189,10 @@ enum SpeechEngineError: LocalizedError {
         case .microphoneFormatUnavailable: return "Microphone input format is unavailable."
         case .audioStartFailed(let detail): return "Could not start audio capture: \(detail)"
         case .analysisFailed(let detail): return "Transcription failed: \(detail)"
+        case .unreadableFile(let name):
+            return "\u{201C}\(name)\u{201D} isn't an audio file this Mac can read."
+        case .fileTooLong(let minutes):
+            return "That recording is longer than \(minutes) minutes. Voice notes up to \(minutes) minutes are supported."
         case .speechPermissionDenied:
             return "English dictation on this macOS needs Speech Recognition. Allow UFlow in System Settings → Privacy & Security → Speech Recognition."
         }
@@ -1604,15 +1610,30 @@ extension SpeechEngine {
     }
 }
 
-#if DEBUG
-// MARK: - File test hook
+// MARK: - Audio files (voice notes)
 
 extension SpeechEngine {
-    /// Runs a recording through the same models, routing and romanizing as a
-    /// live dictation; only the microphone is replaced by the file. Backs
-    /// `--transcribe` (debug builds only).
+    /// Longest file accepted: a voice note, not a meeting. Whisper on a
+    /// 10-minute file already takes a while on a base M1.
+    static let maxFileSeconds: Double = 15 * 60
+
+    /// Runs a saved recording (a WhatsApp or Telegram voice note, a Voice
+    /// Memo, any audio file macOS can read) through the same models,
+    /// routing, clean-up and romanizing as a live dictation; only the
+    /// microphone is replaced by the file. Also backs `--transcribe`.
     func transcribe(file url: URL) async throws -> String {
-        let file = try AVAudioFile(forReading: url)
+        guard !isSessionActive else { throw SpeechEngineError.sessionAlreadyActive }
+        guard isPrepared else { throw SpeechEngineError.notPrepared }
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            throw SpeechEngineError.unreadableFile(url.lastPathComponent)
+        }
+        let seconds = Double(file.length) / file.processingFormat.sampleRate
+        guard seconds <= Self.maxFileSeconds else {
+            throw SpeechEngineError.fileTooLong(Int(Self.maxFileSeconds / 60))
+        }
         guard let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
                                        channels: 1, interleaved: false) else { return "" }
@@ -1668,4 +1689,3 @@ extension SpeechEngine {
                                words: accumulator.words(), spans: accumulator.spans())
     }
 }
-#endif

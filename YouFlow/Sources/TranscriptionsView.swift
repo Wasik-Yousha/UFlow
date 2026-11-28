@@ -29,6 +29,7 @@ struct TranscriptionsView: View {
             records = records.filter {
                 $0.text.localizedCaseInsensitiveContains(trimmed)
                     || $0.engine.localizedCaseInsensitiveContains(trimmed)
+                    || ($0.fileName?.localizedCaseInsensitiveContains(trimmed) ?? false)
             }
         }
 
@@ -42,7 +43,7 @@ struct TranscriptionsView: View {
 
     private var emptyDetail: String {
         if app.transcripts.records.isEmpty {
-            return "Press RECORD, or use \(app.hotkeyDescription) from any app."
+            return "Press RECORD, or use \(app.hotkeyDescription) from any app. To transcribe a voice note, drop it here."
         }
         if filter == .corrected {
             return "No transcription here has been changed by the dictionary yet."
@@ -54,7 +55,16 @@ struct TranscriptionsView: View {
         VStack(spacing: Tok.S.s12) {
             HStack(spacing: Tok.S.s12) {
                 SearchField(placeholder: "Search transcriptions", text: $query)
+                VoiceNoteButton()
                 FilterButton(selection: $filter)
+            }
+
+            if let job = app.fileJob {
+                FileJobStrip(job: job)
+                    .transition(.opacity)
+            } else if let error = app.fileError {
+                FileErrorStrip(message: error) { app.fileError = nil }
+                    .transition(.opacity)
             }
 
             if results.isEmpty {
@@ -87,6 +97,7 @@ struct TranscriptionsView: View {
             )
         }
         .animation(Tok.M.listRow, value: results.count)
+        .animation(Tok.M.listRow, value: app.fileJob)
     }
 }
 
@@ -105,7 +116,7 @@ private struct TranscriptRow: View {
             ZStack {
                 Circle().fill(accent.opacity(0.16))
                 Circle().strokeBorder(accent.opacity(0.45), lineWidth: Tok.W.hairline)
-                Image(systemName: "mic.fill")
+                Image(systemName: record.fileName == nil ? "mic.fill" : "waveform")
                     .font(.system(size: 13))
                     .foregroundStyle(accent)
             }
@@ -120,6 +131,13 @@ private struct TranscriptRow: View {
                         .tokType(Tok.T.caption)
                         .foregroundStyle(Tok.C.textSecondary)
                         .monospacedDigit()
+                    if let name = record.fileName {
+                        Text(name)
+                            .tokType(Tok.T.caption)
+                            .foregroundStyle(Tok.C.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
 
                     Spacer(minLength: Tok.S.s12)
 
@@ -342,5 +360,90 @@ private struct FilterButton: View {
         .onHover { hovering = $0 }
         .onChange(of: selection) { _, _ in SoundKit.play(.tabSwitch) }
         .help("Sort and filter")
+    }
+}
+
+// MARK: - Voice notes
+
+/// Opens the file picker. Sits beside the filter button and looks like it.
+private struct VoiceNoteButton: View {
+    @EnvironmentObject private var app: AppState
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            SoundKit.play(.tabSwitch)
+            app.chooseAudioFiles()
+        } label: {
+            Image(systemName: "waveform.badge.plus")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Tok.C.textSecondary)
+                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
+                .background(
+                    hovering ? Tok.C.surfaceRaised : Tok.C.surface,
+                    in: RoundedRectangle(cornerRadius: Tok.R.control, style: .continuous)
+                )
+                .emboss(Tok.R.control)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(app.isTranscribingFile)
+        .onHover { hovering = $0 }
+        .help("Transcribe a voice note or audio file — or drop one on this window")
+    }
+}
+
+/// "Transcribing “voice-note.opus” · 1 of 2" while a file runs.
+private struct FileJobStrip: View {
+    let job: FileJob
+
+    var body: some View {
+        HStack(spacing: Tok.S.s8) {
+            ProgressView().controlSize(.small)
+            Text("Transcribing \u{201C}\(job.name)\u{201D}")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: Tok.S.s8)
+            if job.total > 1 {
+                Text("\(job.index) of \(job.total)")
+                    .tokType(Tok.T.caption)
+                    .foregroundStyle(Tok.C.textSecondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, Tok.S.s12)
+        .padding(.vertical, Tok.S.s8)
+        .background(Tok.C.surface, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
+    }
+}
+
+private struct FileErrorStrip: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Tok.S.s8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Tok.C.warning)
+            Text(message)
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Tok.S.s8)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Tok.C.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(Tok.S.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tok.C.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: Tok.R.chip, style: .continuous))
     }
 }

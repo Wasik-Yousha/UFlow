@@ -330,6 +330,9 @@ struct TranscriptRecord: Identifiable, Hashable, Codable {
     var duration: TimeInterval
     var text: String
     var corrections: [AppliedCorrection] = []
+    /// Set when this came from an audio file (a voice note), not the mic.
+    /// Optional so history saved before it existed still loads.
+    var fileName: String?
 
     var timeLabel: String {
         let f = DateFormatter()

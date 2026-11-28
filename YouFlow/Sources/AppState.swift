@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
+import AVFAudio
 import Combine
+import UniformTypeIdentifiers
 
 /// Explicit dictation lifecycle states. Transitions are driven exclusively by
 /// AppState; every error path funnels back to a stable state.
@@ -89,6 +91,12 @@ final class AppState: ObservableObject, StatusInfoProvider {
     }
 
     private var sessionTask: Task<Void, Never>?
+    /// Voice-note transcription in progress; dictation waits until it ends.
+    private var fileTask: Task<Void, Never>?
+    /// What the Transcriptions tab shows while files are transcribed.
+    @Published private(set) var fileJob: FileJob?
+    /// The last file that couldn't be transcribed, and why.
+    @Published var fileError: String?
     private var releaseWaiter: CheckedContinuation<Void, Never>?
     private var releasePending = false
     private var isShortPress = false
@@ -440,6 +448,13 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
     /// Shared entry point for both the hotkey and the window's RECORD key.
     private func begin(from origin: Origin) {
+        // A voice note is being transcribed: the models are busy.
+        guard fileTask == nil else {
+            Log.hotkey.info("Trigger DOWN ignored: transcribing a file")
+            SoundKit.play(.error)
+            disarmMicrophone()
+            return
+        }
         // Secure Event Input: fail completely silent. No recording, no HUD,
         // no keystroke synthesis around password fields.
         if origin == .hotkey, IsSecureEventInputEnabled() {
@@ -774,6 +789,11 @@ extension AppState {
 extension AppState {
     var availableUpdate: UpdateChecker.Release? { updates.available }
 
+    func transcribeFileRequested() {
+        NotificationCenter.default.post(name: .showTranscriptions, object: nil)
+        chooseAudioFiles()
+    }
+
     var statusTitle: String {
         switch state {
         case .initializing: return "Starting…"
@@ -927,5 +947,98 @@ final class UpdateChecker: ObservableObject {
             if x != y { return x > y }
         }
         return false
+    }
+}
+
+// MARK: - Voice notes (audio files)
+
+extension Notification.Name {
+    /// Brings the window forward on the Transcriptions tab.
+    static let showTranscriptions = Notification.Name("UFlow.showTranscriptions")
+}
+
+struct FileJob: Equatable {
+    let name: String
+    let index: Int
+    let total: Int
+}
+
+extension AppState {
+    /// Audio types offered in the file picker and accepted on drop. Ogg/Opus
+    /// is what WhatsApp and Telegram save voice notes as.
+    static let audioExtensions: Set<String> = [
+        "opus", "ogg", "oga", "m4a", "mp3", "wav", "aac", "caf", "aif", "aiff", "flac", "mp4", "3gp", "amr",
+    ]
+
+    var isTranscribingFile: Bool { fileTask != nil }
+
+    /// File → Transcribe Audio File…, the Transcriptions tab button, the menu bar.
+    func chooseAudioFiles() {
+        NSApp.activate()
+        let panel = NSOpenPanel()
+        panel.title = "Transcribe a voice note"
+        panel.prompt = "Transcribe"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = Self.audioExtensions.compactMap { UTType(filenameExtension: $0) } + [.audio]
+        guard panel.runModal() == .OK else { return }
+        transcribeFiles(panel.urls)
+    }
+
+    /// Transcribes each file in the current language mode and adds it to the
+    /// history. Dropped files, Finder's Open With, and the file picker all
+    /// land here.
+    func transcribeFiles(_ urls: [URL]) {
+        let files = urls.filter { Self.audioExtensions.contains($0.pathExtension.lowercased()) }
+        guard !files.isEmpty else {
+            if !urls.isEmpty { fileError = "UFlow transcribes audio files: voice notes, Voice Memos, .opus, .m4a, .mp3, .wav." }
+            return
+        }
+        guard fileTask == nil, sessionTask == nil else {
+            SoundKit.play(.error)
+            fileError = "Finish the current dictation first."
+            return
+        }
+        fileError = nil
+        if settings.cleanupEnabled { cleanup.warmUp() }
+        fileTask = Task { [weak self] in
+            guard let self else { return }
+            // Opened from Finder at launch: the models may still be loading.
+            for _ in 0..<120 where !self.enginePrepared {
+                self.fileJob = FileJob(name: files[0].lastPathComponent, index: 1, total: files.count)
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            for (index, url) in files.enumerated() {
+                self.fileJob = FileJob(name: url.lastPathComponent, index: index + 1, total: files.count)
+                let started = Date()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let raw = try await self.engine.transcribe(file: url)
+                    let (text, corrections) = CorrectionEngine.apply(self.dictionary.ruleset, to: FillerFilter.apply(to: raw))
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.fileError = "No speech found in \u{201C}\(url.lastPathComponent)\u{201D}."
+                        continue
+                    }
+                    let seconds = (try? AVAudioFile(forReading: url)).map { Double($0.length) / $0.processingFormat.sampleRate }
+                    self.transcripts.add(TranscriptRecord(
+                        date: started,
+                        engine: "Voice note · \(self.settings.language.shortLabel)",
+                        duration: seconds ?? Date().timeIntervalSince(started),
+                        text: text,
+                        corrections: corrections,
+                        fileName: url.lastPathComponent
+                    ))
+                    SoundKit.play(.keyUp)
+                    Log.app.info("Voice note transcribed (\(index + 1, privacy: .public)/\(files.count, privacy: .public))")
+                } catch {
+                    self.fileError = error.localizedDescription
+                    SoundKit.play(.error)
+                    Log.app.error("Voice note failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            self.fileJob = nil
+            self.fileTask = nil
+        }
     }
 }
