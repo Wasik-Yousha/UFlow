@@ -10,7 +10,14 @@ struct SettingsView: View {
             Section {
                 Picker("Hold", selection: Binding(
                     get: { app.settings.modifierKeyCode },
-                    set: { app.settings.modifierKeyCode = $0 }
+                    set: { code in
+                        app.settings.modifierKeyCode = code
+                        // Drop a paired key the new modifier can't use (Shift + letter).
+                        if let key = app.settings.triggerKeyCode,
+                           !HotkeyManager.Trigger.chordKeys(for: code).contains(where: { $0.code == key }) {
+                            app.settings.triggerKeyCode = nil
+                        }
+                    }
                 )) {
                     ForEach(HotkeyManager.Trigger.modifierKeys, id: \.code) { modifier in
                         Text(modifier.name).tag(modifier.code)
@@ -22,7 +29,7 @@ struct SettingsView: View {
                     set: { app.settings.triggerKeyCode = $0 }
                 )) {
                     Text("Nothing — \(HotkeyManager.Trigger.modifierName(app.settings.modifierKeyCode)) alone").tag(Int?.none)
-                    ForEach(HotkeyManager.Trigger.letterKeys, id: \.code) { key in
+                    ForEach(HotkeyManager.Trigger.chordKeys(for: app.settings.modifierKeyCode), id: \.code) { key in
                         Text(key.name).tag(Optional(key.code))
                     }
                 }
@@ -31,6 +38,17 @@ struct SettingsView: View {
                     Text(app.hotkeyDescription)
                         .foregroundStyle(Tok.C.accent)
                         .monospacedDigit()
+                }
+
+                LabeledContent("Test") {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(app.hotkeyHeld ? Color.green : Color.secondary.opacity(0.3))
+                            .frame(width: 10, height: 10)
+                        Text(!app.hotkeyInstalled ? "Waiting for Input Monitoring permission"
+                             : app.hotkeyHeld ? "Detected" : "Press your hotkey")
+                            .foregroundStyle(app.hotkeyHeld ? Color.green : .secondary)
+                    }
                 }
 
                 Picker("Behavior", selection: Binding(
@@ -54,6 +72,9 @@ struct SettingsView: View {
                         if app.settings.modifierKeyCode == kVK_Function {
                             Text("A quick tap of Fn stays macOS's own (the emoji picker, by default); only a hold starts dictation.")
                         }
+                    }
+                    if app.settings.modifierKeyCode == kVK_Function {
+                        Text("Most non-Apple keyboards have no Fn key. If the test light stays off, choose Right Option or Right Command.")
                     }
                 }
                 .foregroundStyle(.secondary)

@@ -71,6 +71,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         CorrectionEngine.selfCheck()
         if CommandLine.arguments.contains("--self-check") { NSApp.terminate(nil); return }
+        if CommandLine.arguments.contains("--hotkey-selftest") {
+            Task { @MainActor in exit(await HotkeyManager.selfTest() ? 0 : 1) }
+            return
+        }
         if CommandLine.arguments.contains("--dump-menu") { MenuDump.schedule(); return }
         if CommandLine.arguments.contains("--dump-status-menu") { MenuDump.statusMenu(); return }
         if let flag = CommandLine.arguments.firstIndex(of: "--snapshot-hud"), flag + 1 < CommandLine.arguments.count {
