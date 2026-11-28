@@ -306,6 +306,38 @@ enum CorrectionEngine {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
 
+        // Phantom phrases go only when Whisper doubted there was speech.
+        assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.6) == "", "phantom kept")
+        assert(WhisperOutputFilter.apply(to: "ধন্যবাদ।", prompt: "", noSpeech: 0.4) == "", "Bangla phantom kept")
+        assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.02) == "Thank you.", "real thanks dropped")
+        assert(WhisperOutputFilter.apply(to: "Thank you, see you tomorrow.", prompt: "", noSpeech: 0.6)
+               == "Thank you, see you tomorrow.", "sentence with thanks dropped")
+
+        // Cursor context: a dictation into the middle of a sentence fits it.
+        let knownWords: (String) -> Bool = { ["send", "the", "and"].contains($0) }
+        for (text, before, expected) in [
+            ("Send it today.", "and ", "send it today."),
+            ("Send it today.", "and", " send it today."),
+            ("Send it today.", "done. ", "Send it today."),
+            ("Send it today.", "done.", " Send it today."),
+            ("Send it today.", "", "Send it today."),
+            ("Send it today.", "ok\n", "Send it today."),
+            ("Sarah will call.", "and ", "Sarah will call."),
+            ("API keys rotate.", "the ", "API keys rotate."),
+            ("I agree.", "and ", "I agree."),
+            ("আমি আসবো", "ok", " আমি আসবো"),
+            ("Send it today.", "(", "Send it today."),
+        ] as [(String, String, String)] {
+            let got = CursorContext.fit(text, after: before, isOrdinary: knownWords)
+            assert(got == expected, "cursor \(before.debugDescription) + \(text) -> \(got)")
+        }
+        assert(CursorContext.fit("Send it.", after: nil, isOrdinary: knownWords) == "Send it.", "unknown cursor changed text")
+
+        // Update check: numeric, never "newer" for a non-version tag.
+        assert(UpdateChecker.isNewer("1.5", than: "1.4.1") && UpdateChecker.isNewer("1.4.2", than: "1.4.1"))
+        assert(!UpdateChecker.isNewer("1.4", than: "1.4.1") && !UpdateChecker.isNewer("1.4.1", than: "1.4.1"))
+        assert(!UpdateChecker.isNewer("models-v1", than: "1.4.1"))
+
         // Per-app style: layout and the closing period only, never a word.
         assert(AppStyle.forApp(bundleID: "com.apple.Terminal") == .terminal)
         assert(AppStyle.forApp(bundleID: "com.jetbrains.intellij") == .code)
@@ -713,7 +745,20 @@ enum FillerFilter {
 /// - prompt echo: on near-silence Whisper can return its initial prompt,
 ///   dictionary terms included (OpenWhispr #1454).
 enum WhisperOutputFilter {
-    static func apply(to text: String, prompt: String) -> String {
+    /// What Whisper writes over near-silence (its training subtitles). A
+    /// dictation that is exactly one of these is dropped only when Whisper
+    /// itself doubted there was speech, so a real "thank you" still types.
+    static let phantoms: Set<String> = [
+        "thank you", "thanks", "thank you so much", "thanks for watching", "thank you for watching",
+        "please subscribe", "subscribe", "like and subscribe", "you", "bye", "bye bye",
+        "ধন্যবাদ", "সাবস্ক্রাইব", "সাবস্ক্রাইব করুন",
+    ]
+    /// ponytail: FreeFlow drops at 0.1 on Groq's large-v3; these fine-tunes
+    /// are uncalibrated, so this sits higher. Lower it if phantoms get through.
+    static let phantomNoSpeech: Float = 0.25
+
+    /// `noSpeech`: the highest no-speech probability over the segments.
+    static func apply(to text: String, prompt: String, noSpeech: Float = 0) -> String {
         let stripped = text
             .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|[♪♫\x{FFFD}]"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+([,.!?।])"#, with: "$1", options: .regularExpression)
@@ -723,6 +768,9 @@ enum WhisperOutputFilter {
         // "ভাই" that happens to be in it is just the user talking.
         let core = out.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
         if core.split(separator: " ").count >= 3, prompt.contains(core) { return "" }
+        let bare = core.lowercased().replacingOccurrences(of: #"[^\p{L}\p{M}\s]"#, with: "", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if noSpeech >= phantomNoSpeech, phantoms.contains(bare) { return "" }
         return out
     }
 

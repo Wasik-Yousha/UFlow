@@ -531,6 +531,7 @@ final class AppSettings: ObservableObject {
         static let learnFromCorrections = "dictionary.learnFromCorrections"
         static let cleanupEnabled = "cleanup.enabled"
         static let formatForApp = "cleanup.formatForApp"
+        static let checkForUpdates = "ui.checkForUpdates"
     }
 
     private let defaults = UserDefaults.standard
@@ -573,6 +574,11 @@ final class AppSettings: ObservableObject {
         didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
     }
 
+    /// Once a day, an anonymous request to GitHub for the latest release.
+    @Published var checkForUpdates: Bool {
+        didSet { defaults.set(checkForUpdates, forKey: Key.checkForUpdates) }
+    }
+
     @Published var appearance: AppearancePreference {
         didSet {
             defaults.set(appearance.rawValue, forKey: Key.appearance)
@@ -610,6 +616,7 @@ final class AppSettings: ObservableObject {
         learnFromCorrections = defaults.object(forKey: Key.learnFromCorrections) as? Bool ?? false
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
         formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
+        checkForUpdates = defaults.object(forKey: Key.checkForUpdates) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system

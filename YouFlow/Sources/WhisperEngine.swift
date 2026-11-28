@@ -290,7 +290,9 @@ final class WhisperEngine: @unchecked Sendable {
         // join the bytes first and decode once; a stray invalid byte becomes
         // U+FFFD, which the filter drops.
         var bytes: [UInt8] = []
+        var noSpeech: Float = 0
         for segment in 0..<whisper_full_n_segments(context) {
+            noSpeech = max(noSpeech, whisper_full_get_segment_no_speech_prob(context, segment))
             let text = whisper_full_get_segment_text(context, segment)!
             bytes += UnsafeBufferPointer(start: UnsafeRawPointer(text).assumingMemoryBound(to: UInt8.self),
                                          count: strlen(text))
@@ -308,7 +310,7 @@ final class WhisperEngine: @unchecked Sendable {
                 Log.speech.notice("Whisper is slow on this Mac — switching to greedy decoding")
             }
         }
-        return WhisperOutputFilter.apply(to: raw, prompt: "")
+        return WhisperOutputFilter.apply(to: raw, prompt: "", noSpeech: noSpeech)
     }
 
     // MARK: - Download

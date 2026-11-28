@@ -39,6 +39,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
     let suggestions = SuggestionStore()
     /// The on-device clean-up model for this Mac (Settings → Clean-up).
     let cleanup = CleanupController()
+    let updates = UpdateChecker()
 
     private let hotkeyManager = HotkeyManager()
     private let engine = SpeechEngine()
@@ -179,6 +180,11 @@ final class AppState: ObservableObject, StatusInfoProvider {
             .sink { [weak self] enabled in
                 if !enabled { self?.correctionWatcher.cancel() }
             }
+            .store(in: &cancellables)
+
+        settings.$checkForUpdates
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.updates.setEnabled(enabled) }
             .store(in: &cancellables)
     }
 
@@ -668,8 +674,16 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
             if origin == .hotkey, let origin = originApp {
                 state = .injecting
-                let outcome = await injector.inject(text: finalText, origin: origin)
-                watchForCorrections(after: outcome, of: finalText)
+                // Fit the text to where the cursor is (mid-sentence: no capital,
+                // a space if needed) — only when that app is still in front,
+                // and never in a terminal, whose buffer is not a sentence.
+                var typed = finalText
+                if settings.formatForApp, style != .terminal,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == origin.processIdentifier {
+                    typed = CursorContext.fit(finalText, after: CursorContext.textBeforeCursor())
+                }
+                let outcome = await injector.inject(text: typed, origin: origin)
+                watchForCorrections(after: outcome, of: typed)
             }
             state = .ready
             SoundKit.play(.keyUp)
@@ -758,6 +772,8 @@ extension AppState {
 // MARK: - StatusInfoProvider
 
 extension AppState {
+    var availableUpdate: UpdateChecker.Release? { updates.available }
+
     var statusTitle: String {
         switch state {
         case .initializing: return "Starting…"
@@ -850,5 +866,66 @@ private final class ProgressText: @unchecked Sendable {
             last = text
             return text
         }
+    }
+}
+
+// MARK: - Update check
+
+/// Asks GitHub once a day whether a newer UFlow release exists, so nobody is
+/// left on an old build. One anonymous request for the public "latest
+/// release" record: no account, no identifier, nothing about the user or
+/// their dictations. Switch it off in Settings → Interface.
+@MainActor
+final class UpdateChecker: ObservableObject {
+    struct Release: Equatable {
+        let version: String
+        let page: URL
+    }
+
+    @Published private(set) var available: Release?
+    private var timer: Timer?
+    private static let endpoint = URL(string: "https://api.github.com/repos/Wasik-Yousha/UFlow/releases/latest")!
+    private static let interval: TimeInterval = 24 * 60 * 60
+
+    func setEnabled(_ enabled: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard enabled else { available = nil; return }
+        check()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.check() }
+        }
+    }
+
+    func check() {
+        Task {
+            var request = URLRequest(url: Self.endpoint, timeoutInterval: 15)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("UFlow", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String,
+                  let page = (json["html_url"] as? String).flatMap(URL.init(string:)) else { return }
+            let latest = String(tag.drop(while: { $0 == "v" || $0 == "V" }))
+            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            available = Self.isNewer(latest, than: current) ? Release(version: latest, page: page) : nil
+            if let available { Log.app.info("Update available: \(available.version, privacy: .public)") }
+        }
+    }
+
+    /// Numeric, part by part ("1.4.2" > "1.4.1", "1.5" > "1.4.9"). A tag that
+    /// isn't a version (the models release) is never newer.
+    nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
+        func parts(_ v: String) -> [Int]? {
+            let p = v.split(separator: ".").map { Int($0) }
+            return p.isEmpty || p.contains(nil) ? nil : p.compactMap { $0 }
+        }
+        guard let a = parts(candidate), let b = parts(current) else { return false }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
     }
 }

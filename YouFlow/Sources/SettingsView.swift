@@ -147,10 +147,14 @@ struct SettingsView: View {
                     get: { app.settings.launchAtLogin },
                     set: { app.settings.launchAtLogin = $0 }
                 ))
+                Toggle("Check for updates", isOn: Binding(
+                    get: { app.settings.checkForUpdates },
+                    set: { app.settings.checkForUpdates = $0 }
+                ))
             } header: {
                 Text("Interface")
             } footer: {
-                Text("Appearance applies to the window and the floating recorder bar together.")
+                Text("Appearance applies to the window and the floating recorder bar together. The update check asks GitHub once a day for the latest release number — it sends nothing about you or what you dictate — and shows \u{201C}Update Available\u{201D} in the menu bar when there is one.")
                     .foregroundStyle(.secondary)
             }
 
