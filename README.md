@@ -21,6 +21,16 @@ Install in one line — paste into Terminal:
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
 
+## New in 1.5: voice notes, voice shortcuts, and it knows where you're typing
+
+- **Transcribe voice notes, offline.** Drop a WhatsApp or Telegram voice note (.opus), a Voice Memo (.m4a), an .mp3 or a .wav on the window — or use the waveform button in Transcriptions, *Transcribe Voice Note…* in the menu bar, or Finder's *Open With → UFlow*. Bangla, Banglish or English, up to 15 minutes, through the same models and clean-up as dictation.
+- **Voice shortcuts.** Say "my email" and get your address; say "my signature" and get three lines. Dictionary → New entry → *Shortcut*, or `@my email => me@example.com` in dictionary.txt (`\n` for a new line).
+- **Formats for the app you're in.** No lists or closing period in code editors and terminals, no line breaks in terminals (so a paste can't run a command), no closing period on one-line chat messages. Dictate into the middle of a sentence and the first word isn't capitalised. Your words never change. Settings → Clean-up → *Format for the app I'm in*.
+- **Long Bangla dictations are faster.** After 10 seconds, Bangla is transcribed at each pause while you keep talking, so letting go only waits for the last few seconds (27 s of Bangla: 1.5 s → 0.7 s).
+- **Runs on macOS 14 and 15 too.** English there uses Apple's older on-device recognizer.
+- **Fewer phantom words.** A Bangla-mode "Thank you" or "ধন্যবাদ" out of silence is dropped when Whisper itself says nobody spoke.
+- **Update check.** Once a day UFlow asks GitHub for the latest version number (nothing else is sent) and says so in the menu bar. Off in Settings → Interface.
+
 ## New in 1.4.1: more hotkeys, and hold works with every one
 
 - Hold **Right Option**, **Right Command**, **Right Control**, **Right Shift**, or Control, Option, Command or Shift on either side. Keyboards without an Fn key now work.
