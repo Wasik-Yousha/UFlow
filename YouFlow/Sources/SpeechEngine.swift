@@ -34,11 +34,14 @@ private actor CompletionRace {
 
 /// Unifies the result types of SpeechTranscriber and DictationTranscriber so a
 /// single consumption path can drain either backend's results stream.
+@available(macOS 26, *)
 protocol TextualSpeechResult: SpeechModuleResult {
     var text: AttributedString { get }
 }
 
+@available(macOS 26, *)
 extension SpeechTranscriber.Result: TextualSpeechResult {}
+@available(macOS 26, *)
 extension DictationTranscriber.Result: TextualSpeechResult {}
 
 // MARK: - Accumulator
@@ -172,6 +175,7 @@ enum SpeechEngineError: LocalizedError {
     case microphoneFormatUnavailable
     case audioStartFailed(String)
     case analysisFailed(String)
+    case speechPermissionDenied
 
     var errorDescription: String? {
         switch self {
@@ -183,6 +187,8 @@ enum SpeechEngineError: LocalizedError {
         case .microphoneFormatUnavailable: return "Microphone input format is unavailable."
         case .audioStartFailed(let detail): return "Could not start audio capture: \(detail)"
         case .analysisFailed(let detail): return "Transcription failed: \(detail)"
+        case .speechPermissionDenied:
+            return "English dictation on this macOS needs Speech Recognition. Allow UFlow in System Settings → Privacy & Security → Speech Recognition."
         }
     }
 }
@@ -281,6 +287,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
 /// - The engine is an actor, structurally preventing overlapping sessions.
 actor SpeechEngine {
     /// Freshly-built module set for one session.
+    @available(macOS 26, *)
     private enum Backend {
         case transcriber(SpeechTranscriber)
         case dictation(DictationTranscriber)
@@ -295,10 +302,8 @@ actor SpeechEngine {
 
     /// Live per-session state.
     private struct ActiveSession {
-        let analyzer: SpeechAnalyzer
+        let recognizer: any AppleRecognizer
         let capture: MicCapture
-        let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
-        let consumerTask: Task<Void, Never>
         let accumulator: TranscriptAccumulator
         let startedAt: ContinuousClock.Instant
         let yielded: YieldCounter
@@ -312,6 +317,16 @@ actor SpeechEngine {
     private var resolvedLocale: Locale?
     private var prefersDictationFallback = false
     private(set) var preparedFormat: AVAudioFormat?
+    /// macOS 14–15 only: Apple's older recognizer, held to on-device use.
+    private var legacyRecognizer: SFSpeechRecognizer?
+
+    /// Debug builds: `UFLOW_LEGACY_SPEECH=1` runs the macOS 14–15 path on a
+    /// newer Mac, so it can be tested without an old one.
+    #if DEBUG
+    static let forceLegacySpeech = ProcessInfo.processInfo.environment["UFLOW_LEGACY_SPEECH"] != nil
+    #else
+    static let forceLegacySpeech = false
+    #endif
 
     private var activeSession: ActiveSession?
 
@@ -464,6 +479,7 @@ actor SpeechEngine {
     var activeBackendName: String {
         if language.usesWhisper { return whisper.isReady ? "Whisper (on-device)" : "Not ready" }
         guard resolvedLocale != nil else { return "Not ready" }
+        if legacyRecognizer != nil { return "Apple (on-device)" }
         return prefersDictationFallback ? "Dictation" : "Apple (streaming)"
     }
 
@@ -487,6 +503,12 @@ actor SpeechEngine {
             // utterances that turn out to be pure English. Optional: without
             // it, Whisper handles everything.
             guard language.usesEnglishCompanion else { return }
+            // Routing between the two is tuned on SpeechAnalyzer's word
+            // confidence; before macOS 26 Whisper writes everything.
+            guard #available(macOS 26, *), !Self.forceLegacySpeech else {
+                Log.speech.notice("English companion needs macOS 26 — Whisper writes everything")
+                return
+            }
             do {
                 try await prepareApple(progressHandler: nil)
             } catch {
@@ -499,6 +521,10 @@ actor SpeechEngine {
 
     private func prepareApple(progressHandler: (@Sendable (Double) -> Void)?) async throws {
         guard resolvedLocale == nil else { return }
+        guard #available(macOS 26, *), !Self.forceLegacySpeech else {
+            try await prepareLegacyApple()
+            return
+        }
 
         let requestedLocale = Locale(identifier: "en-US")
         let useFallback: Bool
@@ -543,6 +569,25 @@ actor SpeechEngine {
         Log.speech.info("SpeechAnalyzer prewarmed and released (format=\(format?.description ?? "nil", privacy: .public))")
     }
 
+    /// macOS 14–15: SFSpeechRecognizer, only if it can run on this Mac. It is
+    /// never allowed to send audio to Apple's servers — UFlow's promise is
+    /// that the voice stays on the machine — so no on-device model means no
+    /// English, not a quiet upload.
+    private func prepareLegacyApple() async throws {
+        let status = await withCheckedContinuation { (done: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0) }
+        }
+        guard status == .authorized else { throw SpeechEngineError.speechPermissionDenied }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.supportsOnDeviceRecognition else {
+            throw SpeechEngineError.localeUnsupported
+        }
+        legacyRecognizer = recognizer
+        resolvedLocale = recognizer.locale
+        Log.speech.info("Using SFSpeechRecognizer on-device (pre-macOS 26)")
+    }
+
+    @available(macOS 26, *)
     private func ensureAssets(
         for modules: [any SpeechModule],
         progressHandler: (@Sendable (Double) -> Void)?
@@ -567,6 +612,7 @@ actor SpeechEngine {
 
     /// The streaming preset plus per-word confidence, which the Bangla modes
     /// use to tell an English utterance from a Bangla one.
+    @available(macOS 26, *)
     private static func makeTranscriber(_ locale: Locale) -> SpeechTranscriber {
         let preset = SpeechTranscriber.Preset.progressiveTranscription
         return SpeechTranscriber(locale: locale,
@@ -577,6 +623,7 @@ actor SpeechEngine {
 
     /// Builds a fresh module set for a new session. Cheap: the underlying
     /// models remain resident via process-lifetime retention.
+    @available(macOS 26, *)
     private func makeBackend() throws -> Backend {
         guard let locale = resolvedLocale else { throw SpeechEngineError.notPrepared }
         if prefersDictationFallback {
@@ -615,6 +662,51 @@ actor SpeechEngine {
         defer { if !started { capture.stop() } }
         let hardwareFormat = capture.format
 
+        let accumulator = TranscriptAccumulator()
+        let recognizer: any AppleRecognizer
+        if #available(macOS 26, *), !Self.forceLegacySpeech {
+            recognizer = try await startAnalyzer(hardwareFormat: hardwareFormat, accumulator: accumulator)
+        } else {
+            guard let legacy = legacyRecognizer, legacy.isAvailable else { throw SpeechEngineError.notPrepared }
+            recognizer = LegacyRecognizer(recognizer: legacy, bias: biasTerms, accumulator: accumulator)
+        }
+
+        // Bangla modes: Whisper hears the same buffers, at its own 16 kHz mono.
+        let whisperFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
+                                          channels: 1, interleaved: false)!
+        let whisperConverter = collector != nil && whisperFormat != hardwareFormat
+            ? AVAudioConverter(from: hardwareFormat, to: whisperFormat) : nil
+
+        // Lightweight realtime tap: convert the buffer and yield it onward.
+        let counter = YieldCounter()
+        // Audio captured before this point is replayed first, in order.
+        capture.attach { buffer in
+            onLevel?(Self.normalizedLevel(of: buffer))
+            if let collector, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
+               let channel = mono.floatChannelData?[0] {
+                collector.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
+            }
+            if recognizer.append(buffer) { counter.count += 1 }
+        }
+        started = true
+
+        activeSession = ActiveSession(
+            recognizer: recognizer,
+            capture: capture,
+            accumulator: accumulator,
+            startedAt: ContinuousClock.now,
+            yielded: counter,
+            collector: collector,
+            language: language
+        )
+        Log.speech.info("Recording started")
+    }
+
+    /// macOS 26: a fresh SpeechAnalyzer over an AsyncStream of mic buffers,
+    /// its results already being drained.
+    @available(macOS 26, *)
+    private func startAnalyzer(hardwareFormat: AVAudioFormat,
+                               accumulator: TranscriptAccumulator) async throws -> ModernRecognizer {
         let backend = try makeBackend()
         let modules = backend.modules
 
@@ -625,8 +717,6 @@ actor SpeechEngine {
         ) ?? hardwareFormat
         let converter: AVAudioConverter? =
             targetFormat != hardwareFormat ? AVAudioConverter(from: hardwareFormat, to: targetFormat) : nil
-
-        let accumulator = TranscriptAccumulator()
 
         // Audio flows into the analyzer through this stream. Unbounded buffering
         // keeps realtime capture safe: short dictations hold trivial memory.
@@ -668,40 +758,8 @@ actor SpeechEngine {
             consumerTask.cancel()
             throw SpeechEngineError.analysisFailed(error.localizedDescription)
         }
-
-        // Bangla modes: Whisper hears the same buffers, at its own 16 kHz mono.
-        let whisperFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
-                                          channels: 1, interleaved: false)!
-        let whisperConverter = collector != nil && whisperFormat != hardwareFormat
-            ? AVAudioConverter(from: hardwareFormat, to: whisperFormat) : nil
-
-        // Lightweight realtime tap: convert the buffer and yield it onward.
-        let counter = YieldCounter()
-        // Audio captured before this point is replayed first, in order.
-        capture.attach { buffer in
-            onLevel?(Self.normalizedLevel(of: buffer))
-            if let collector, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
-               let channel = mono.floatChannelData?[0] {
-                collector.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
-            }
-            guard let output = Self.converted(buffer, with: converter, to: targetFormat) else { return }
-            counter.count += 1
-            continuation.yield(AnalyzerInput(buffer: output))
-        }
-        started = true
-
-        activeSession = ActiveSession(
-            analyzer: analyzer,
-            capture: capture,
-            inputContinuation: continuation,
-            consumerTask: consumerTask,
-            accumulator: accumulator,
-            startedAt: ContinuousClock.now,
-            yielded: counter,
-            collector: collector,
-            language: language
-        )
-        Log.speech.info("Recording started")
+        return ModernRecognizer(analyzer: analyzer, input: continuation, consumer: consumerTask,
+                                converter: converter, format: targetFormat)
     }
 
     /// Stops capture, finalizes analyzer input, waits for the stabilized final
@@ -953,8 +1011,8 @@ actor SpeechEngine {
         // 1) Stop microphone capture immediately.
         session.capture.stop()
 
-        // 2) Tell the stream no more audio is coming.
-        session.inputContinuation.finish()
+        // 2) Tell the recognizer no more audio is coming.
+        session.recognizer.endAudio()
         Log.speech.info("Audio buffers delivered to analyzer: \(session.yielded.count, privacy: .public)")
 
         // A release that lands before the microphone's first buffer (a quick
@@ -968,47 +1026,9 @@ actor SpeechEngine {
             return AppleTranscript()
         }
 
-        // 3) Ask the analyzer to finalize everything received so far. Bounded
-        //    by a timeout so a wedged pipeline can never hang the app.
-        let finalizeTask = Task { try await session.analyzer.finalizeAndFinishThroughEndOfInput() }
-        // awaitCompletion returns TRUE when the task finished in time — do not
-        // read it as "timed out", or every successful finalization gets torn
-        // down by cancelAndFinishNow() and the final results are discarded.
-        let finalizedInTime = await Self.awaitCompletion(of: finalizeTask, within: finalizeBudget)
-        if !finalizedInTime {
-            Log.speech.warning("Finalization timed out — cancelling analysis")
-            finalizeTask.cancel()
-
-            // Apple's emergency cancellation is normally immediate, but keep
-            // it behind its own watchdog too. A framework operation that is
-            // already wedged must not be able to strand the HUD a second time
-            // through the recovery path.
-            let cancellationTask = Task { await session.analyzer.cancelAndFinishNow() }
-            let cancelledInTime = await Self.awaitCompletion(of: cancellationTask, within: .seconds(2))
-            if !cancelledInTime {
-                Log.speech.error("Speech cancellation timed out — abandoning analyzer")
-                cancellationTask.cancel()
-            }
-        } else {
-            Log.speech.info("Speech finalization completed")
-        }
-
-        // 4) Drain remaining results only after a successful finalization. If
-        // finalization itself timed out, cancellation cannot yield a reliable
-        // final result and another full drain deadline would just keep the dead
-        // HUD visible longer.
-        if finalizedInTime {
-            let drainedInTime = await Self.awaitCompletion(of: session.consumerTask, within: drainBudget)
-            if !drainedInTime {
-                session.consumerTask.cancel()
-                // Do not immediately await the cancelled task here: an
-                // AsyncSequence supplied by the framework may fail to observe
-                // cancellation, which would undo the timeout above.
-                Log.speech.warning("Results drain timed out — abandoning consumer")
-            }
-        } else {
-            session.consumerTask.cancel()
-        }
+        // 3–4) Finalize and collect the last results, each step behind a
+        //      watchdog so a wedged framework can never hang the app.
+        await session.recognizer.finish(finalizeWithin: finalizeBudget, drainWithin: drainBudget)
 
         let text = session.accumulator.finalText()
         activeSession = nil
@@ -1028,20 +1048,7 @@ actor SpeechEngine {
         }
         guard let session = activeSession else { return }
         session.capture.stop()
-        session.inputContinuation.finish()
-
-        let cancellationTask = Task { await session.analyzer.cancelAndFinishNow() }
-        let cancelledInTime = await Self.awaitCompletion(of: cancellationTask, within: .seconds(2))
-        if !cancelledInTime {
-            Log.speech.error("Speech cancellation timed out — abandoning analyzer")
-            cancellationTask.cancel()
-        }
-
-        session.consumerTask.cancel()
-        let consumerStopped = await Self.awaitCompletion(of: session.consumerTask, within: .seconds(1))
-        if !consumerStopped {
-            Log.speech.warning("Cancelled results consumer did not stop in time")
-        }
+        await session.recognizer.cancel()
         activeSession = nil
         Log.speech.info("Session cancelled")
     }
@@ -1168,6 +1175,7 @@ actor SpeechEngine {
     }
 
     /// Drives one results sequence into the accumulator until the stream ends.
+    @available(macOS 26, *)
     private func drain<S: AsyncSequence>(
         _ sequence: S,
         into accumulator: TranscriptAccumulator
@@ -1204,7 +1212,7 @@ actor SpeechEngine {
     /// Awaits a task with a deadline. Returns true when the task finished in
     /// time, false on timeout (the task stays runnable; caller decides whether
     /// to cancel it).
-    private static func awaitCompletion<F: Error>(
+    fileprivate static func awaitCompletion<F: Error>(
         of task: Task<Void, F>,
         within duration: Duration
     ) async -> Bool {
@@ -1372,6 +1380,161 @@ final class MicCapture: @unchecked Sendable {
     }
 }
 
+// MARK: - Apple recognizers
+
+/// The English recognizer behind one recording. macOS 26 has SpeechAnalyzer
+/// (streaming, word confidence); macOS 14–15 fall back to SFSpeechRecognizer,
+/// held to on-device recognition. Either way no extra model is loaded: both
+/// are part of macOS.
+protocol AppleRecognizer: AnyObject, Sendable {
+    /// Realtime audio thread: keep it cheap. True when the buffer was taken.
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool
+    /// No more audio is coming.
+    func endAudio()
+    /// Waits for the final results, each step within its budget. Results
+    /// land in the session's accumulator.
+    func finish(finalizeWithin: Duration, drainWithin: Duration) async
+    /// Stops at once; results so far are discarded.
+    func cancel() async
+}
+
+@available(macOS 26, *)
+final class ModernRecognizer: AppleRecognizer, @unchecked Sendable {
+    private let analyzer: SpeechAnalyzer
+    private let input: AsyncStream<AnalyzerInput>.Continuation
+    private let consumer: Task<Void, Never>
+    private let converter: AVAudioConverter?
+    private let format: AVAudioFormat
+
+    init(analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation, consumer: Task<Void, Never>,
+         converter: AVAudioConverter?, format: AVAudioFormat) {
+        self.analyzer = analyzer
+        self.input = input
+        self.consumer = consumer
+        self.converter = converter
+        self.format = format
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let output = SpeechEngine.converted(buffer, with: converter, to: format) else { return false }
+        input.yield(AnalyzerInput(buffer: output))
+        return true
+    }
+
+    func endAudio() { input.finish() }
+
+    func finish(finalizeWithin finalizeBudget: Duration, drainWithin drainBudget: Duration) async {
+        let analyzer = analyzer
+        // Ask the analyzer to finalize everything received so far.
+        let finalizeTask = Task { try await analyzer.finalizeAndFinishThroughEndOfInput() }
+        // awaitCompletion returns TRUE when the task finished in time — do not
+        // read it as "timed out", or every successful finalization gets torn
+        // down by cancelAndFinishNow() and the final results are discarded.
+        let finalizedInTime = await SpeechEngine.awaitCompletion(of: finalizeTask, within: finalizeBudget)
+        if !finalizedInTime {
+            Log.speech.warning("Finalization timed out — cancelling analysis")
+            finalizeTask.cancel()
+            // Apple's emergency cancellation is normally immediate, but keep
+            // it behind its own watchdog too. A framework operation that is
+            // already wedged must not be able to strand the HUD a second time
+            // through the recovery path.
+            let cancellationTask = Task { await analyzer.cancelAndFinishNow() }
+            if !(await SpeechEngine.awaitCompletion(of: cancellationTask, within: .seconds(2))) {
+                Log.speech.error("Speech cancellation timed out — abandoning analyzer")
+                cancellationTask.cancel()
+            }
+            // Cancellation cannot yield a reliable final result, and another
+            // full drain deadline would just keep the dead HUD visible longer.
+            consumer.cancel()
+            return
+        }
+        Log.speech.info("Speech finalization completed")
+
+        // Drain the remaining results.
+        if !(await SpeechEngine.awaitCompletion(of: consumer, within: drainBudget)) {
+            consumer.cancel()
+            // Do not immediately await the cancelled task here: an
+            // AsyncSequence supplied by the framework may fail to observe
+            // cancellation, which would undo the timeout above.
+            Log.speech.warning("Results drain timed out — abandoning consumer")
+        }
+    }
+
+    func cancel() async {
+        input.finish()
+        let analyzer = analyzer
+        let cancellationTask = Task { await analyzer.cancelAndFinishNow() }
+        if !(await SpeechEngine.awaitCompletion(of: cancellationTask, within: .seconds(2))) {
+            Log.speech.error("Speech cancellation timed out — abandoning analyzer")
+            cancellationTask.cancel()
+        }
+        consumer.cancel()
+        if !(await SpeechEngine.awaitCompletion(of: consumer, within: .seconds(1))) {
+            Log.speech.warning("Cancelled results consumer did not stop in time")
+        }
+    }
+}
+
+/// macOS 14–15. Final results only: SFSpeechRecognizer revises its whole
+/// transcript as it goes, and only the final one is typed.
+final class LegacyRecognizer: AppleRecognizer, @unchecked Sendable {
+    private let request = SFSpeechAudioBufferRecognitionRequest()
+    private var task: SFSpeechRecognitionTask?
+    private let done = CompletionRace()
+
+    init(recognizer: SFSpeechRecognizer, bias: [String], accumulator: TranscriptAccumulator) {
+        request.requiresOnDeviceRecognition = true   // never Apple's servers
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = bias
+        let done = done
+        task = recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                let text = result.bestTranscription.formattedString
+                guard result.isFinal else {
+                    accumulator.append(text, isFinal: false)
+                    return
+                }
+                let segments = result.bestTranscription.segments
+                let letters = segments.reduce(0) { $0 + $1.substring.count }
+                let confidence = segments.reduce(0.0) { $0 + Double($1.confidence) * Double($1.substring.count) }
+                accumulator.append(text, isFinal: true,
+                                   confidence: (confidence, letters),
+                                   words: segments.map { AppleWord(text: $0.substring, confidence: Double($0.confidence)) },
+                                   spans: segments.map { AppleSpan(time: $0.timestamp...($0.timestamp + $0.duration), words: 1) })
+            }
+            // Silence ends with "no speech detected", which is just an empty result.
+            if error != nil || result?.isFinal == true {
+                Task { await done.resolve(with: true) }
+            }
+        }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        request.append(buffer)
+        return true
+    }
+
+    func endAudio() { request.endAudio() }
+
+    func finish(finalizeWithin finalizeBudget: Duration, drainWithin _: Duration) async {
+        let done = done
+        let waiter = Task { _ = await done.value() }
+        if !(await SpeechEngine.awaitCompletion(of: waiter, within: finalizeBudget)) {
+            Log.speech.warning("Recognition timed out — cancelling")
+            task?.cancel()
+            waiter.cancel()
+        }
+    }
+
+    func cancel() async {
+        request.endAudio()
+        task?.cancel()
+        await done.resolve(with: false)
+    }
+}
+
 /// Buffers yielded into the analyzer this session. Written only from the
 /// realtime tap (one thread) and read after the tap is removed.
 final class YieldCounter: @unchecked Sendable {
@@ -1470,6 +1633,7 @@ extension SpeechEngine {
     }
 
     private func appleTranscript(of url: URL) async throws -> AppleTranscript {
+        guard #available(macOS 26, *), !Self.forceLegacySpeech else { return try await legacyTranscript(of: url) }
         let backend = try makeBackend()
         let accumulator = TranscriptAccumulator()
         let consumer = Task {
@@ -1482,6 +1646,24 @@ extension SpeechEngine {
                                       options: .init(priority: .userInitiated, modelRetention: .processLifetime))
         try await analyzer.start(inputAudioFile: AVAudioFile(forReading: url), finishAfterFile: true)
         await consumer.value
+        return AppleTranscript(text: accumulator.finalText(), confidence: accumulator.meanConfidence(),
+                               words: accumulator.words(), spans: accumulator.spans())
+    }
+
+    /// The file fed through `LegacyRecognizer` in mic-sized buffers, exactly
+    /// as a live recording would be.
+    private func legacyTranscript(of url: URL) async throws -> AppleTranscript {
+        guard let legacy = legacyRecognizer else { throw SpeechEngineError.notPrepared }
+        let accumulator = TranscriptAccumulator()
+        let recognizer = LegacyRecognizer(recognizer: legacy, bias: biasTerms, accumulator: accumulator)
+        let file = try AVAudioFile(forReading: url)
+        while file.framePosition < file.length {
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else { break }
+            try file.read(into: chunk)
+            _ = recognizer.append(chunk)
+        }
+        recognizer.endAudio()
+        await recognizer.finish(finalizeWithin: .seconds(30), drainWithin: .seconds(30))
         return AppleTranscript(text: accumulator.finalText(), confidence: accumulator.meanConfidence(),
                                words: accumulator.words(), spans: accumulator.spans())
     }

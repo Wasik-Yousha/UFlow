@@ -28,5 +28,7 @@
 	<string>UFlow needs the microphone to transcribe what you say.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>On macOS 14 and 15, UFlow uses Apple's on-device speech recognition for English. Your voice never leaves your Mac.</string>
 </dict>
 </plist>

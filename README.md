@@ -13,7 +13,7 @@ Hold Fn,   talk,   let go to STOP. The text lands where your cursor was, instant
 
 **Fast.** The model runs on your Mac, not on somebody's GPU in Virginia. English is transcribed while you're still talking, so the text is already waiting when you stop. No upload, no queue, no spinner.
 
-**[Download UFlow 1.4.1](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 26+ · Apple Silicon (M1 and later) · your voice never leaves the machine
+**[Download UFlow 1.4.1](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
 
 Install in one line — paste into Terminal:
 
@@ -173,7 +173,7 @@ If you're asking Claude Code, Codex, Antigravity, or a similar agent to install 
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
 
-That's the whole job — the script checks for macOS 26+, downloads the latest release, verifies its checksum, installs to `/Applications`, and launches it. An agent should not fetch the `.dmg` and drag it into `/Applications` by hand — that path leaves a quarantine flag that only a human clicking "Open Anyway" in System Settings can clear; the script sidesteps it entirely.
+That's the whole job — the script checks for macOS 14+, downloads the latest release, verifies its checksum, installs to `/Applications`, and launches it. An agent should not fetch the `.dmg` and drag it into `/Applications` by hand — that path leaves a quarantine flag that only a human clicking "Open Anyway" in System Settings can clear; the script sidesteps it entirely.
 
 Two things happen after that no agent can do on your behalf, because they're OS security prompts, not app UI: **you'll be asked to grant Microphone, Input Monitoring, and Accessibility** the first time UFlow runs. An agent can tell you these are coming and why (see the table below); only you can click Allow.
 
@@ -274,7 +274,7 @@ YouFlow/Sources/
 
 ## What's not there yet
 
-**macOS 26 or newer only.** The whole transcription path is Apple's `SpeechAnalyzer`, which doesn't exist before that. Making it run on older systems means a second engine, not a config flag — that's [issue #1](https://github.com/Wasik-Yousha/UFlow/issues/1), and it's in progress.
+**English is best on macOS 26.** There it's Apple's `SpeechAnalyzer`, which types while you talk. On macOS 14 and 15 UFlow uses Apple's older on-device recognizer instead (it asks for Speech Recognition permission once): the words appear when you let go, with a little less punctuation, and in the Bangla modes Whisper writes the whole sentence. Your voice still never leaves the Mac.
 
 **Bangla is transcribed when you let go**, not while you talk — there's no streaming Bangla model that runs on a Mac yet. Mixed sentences packed with technical terms ("numpy linalg eigvals") are still the hardest case.
 
