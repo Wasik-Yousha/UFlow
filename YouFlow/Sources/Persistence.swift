@@ -57,6 +57,14 @@ struct DictionaryEntry: Identifiable, Hashable, Codable {
             case .shortcut: return "SHORTCUT"
             }
         }
+        /// For pickers and filters.
+        var name: String {
+            switch self {
+            case .term: return "Word or phrase"
+            case .fix: return "Correction"
+            case .shortcut: return "Shortcut"
+            }
+        }
     }
 
     var id = UUID()
@@ -370,6 +378,16 @@ final class TranscriptStore: ObservableObject {
         records.removeAll()
         save()
     }
+
+    /// Clears one tab's worth: dictations or voice notes.
+    func deleteAll(where shouldDelete: (TranscriptRecord) -> Bool) {
+        records.removeAll(where: shouldDelete)
+        save()
+    }
+
+    /// Dictations only (not voice notes): what "Paste Last Dictation" means.
+    var dictations: [TranscriptRecord] { records.filter { $0.fileName == nil } }
+    var voiceNotes: [TranscriptRecord] { records.filter { $0.fileName != nil } }
 
     private func load() {
         guard let data = try? Data(contentsOf: Store.transcriptsFile),

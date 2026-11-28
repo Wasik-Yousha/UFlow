@@ -3,9 +3,15 @@ import SwiftUI
 /// The main window: hardware deck on top, tabs, then the working area.
 struct MainWindowView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case transcriptions, dictionary
+        case transcriptions, dictionary, voiceNotes
         var id: String { rawValue }
-        var title: String { self == .transcriptions ? "Transcriptions" : "Dictionary" }
+        var title: String {
+            switch self {
+            case .transcriptions: "Transcriptions"
+            case .dictionary: "Dictionary"
+            case .voiceNotes: "Voice Notes"
+            }
+        }
     }
 
     @EnvironmentObject private var app: AppState
@@ -42,6 +48,7 @@ struct MainWindowView: View {
                     switch tab {
                     case .transcriptions: TranscriptionsView()
                     case .dictionary: DictionaryView()
+                    case .voiceNotes: VoiceNotesView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -61,13 +68,13 @@ struct MainWindowView: View {
         .animation(Tok.M.listRow, value: dropTargeted)
         .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
             Self.loadURLs(from: providers) { urls in
-                tab = .transcriptions
+                tab = .voiceNotes
                 app.transcribeFiles(urls)
             }
             return true
         }
-        .onReceive(NotificationCenter.default.publisher(for: .showTranscriptions)) { _ in
-            tab = .transcriptions
+        .onReceive(NotificationCenter.default.publisher(for: .showVoiceNotes)) { _ in
+            tab = .voiceNotes
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Picks up edits made to dictionary.txt in a text editor.

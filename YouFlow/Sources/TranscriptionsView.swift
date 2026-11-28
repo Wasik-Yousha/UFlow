@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Past transcriptions: searchable, copyable, and honest about what the
 /// dictionary changed.
@@ -22,7 +23,7 @@ struct TranscriptionsView: View {
     @State private var filter: Filter = .newest
 
     private var results: [TranscriptRecord] {
-        var records = app.transcripts.records
+        var records = app.transcripts.dictations
 
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty {
@@ -42,8 +43,8 @@ struct TranscriptionsView: View {
     }
 
     private var emptyDetail: String {
-        if app.transcripts.records.isEmpty {
-            return "Press RECORD, or use \(app.hotkeyDescription) from any app. To transcribe a voice note, drop it here."
+        if app.transcripts.dictations.isEmpty {
+            return "Press RECORD, or use \(app.hotkeyDescription) from any app. Voice notes have their own tab."
         }
         if filter == .corrected {
             return "No transcription here has been changed by the dictionary yet."
@@ -55,22 +56,13 @@ struct TranscriptionsView: View {
         VStack(spacing: Tok.S.s12) {
             HStack(spacing: Tok.S.s12) {
                 SearchField(placeholder: "Search transcriptions", text: $query)
-                VoiceNoteButton()
                 FilterButton(selection: $filter)
-            }
-
-            if let job = app.fileJob {
-                FileJobStrip(job: job)
-                    .transition(.opacity)
-            } else if let error = app.fileError {
-                FileErrorStrip(message: error) { app.fileError = nil }
-                    .transition(.opacity)
             }
 
             if results.isEmpty {
                 EmptyState(
                     icon: "waveform",
-                    title: app.transcripts.records.isEmpty ? "No recordings yet" : "Nothing matches",
+                    title: app.transcripts.dictations.isEmpty ? "No recordings yet" : "Nothing matches",
                     detail: emptyDetail
                 )
             } else {
@@ -89,15 +81,14 @@ struct TranscriptionsView: View {
             Spacer(minLength: 0)
 
             Footer(
-                count: app.transcripts.records.count,
+                count: app.transcripts.dictations.count,
                 noun: ("recording", "recordings"),
-                action: app.transcripts.records.isEmpty ? nil : ("Delete all", .delete, {
-                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll() }
+                action: app.transcripts.dictations.isEmpty ? nil : ("Delete all", .delete, {
+                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll { $0.fileName == nil } }
                 })
             )
         }
         .animation(Tok.M.listRow, value: results.count)
-        .animation(Tok.M.listRow, value: app.fileJob)
     }
 }
 
@@ -365,34 +356,6 @@ private struct FilterButton: View {
 
 // MARK: - Voice notes
 
-/// Opens the file picker. Sits beside the filter button and looks like it.
-private struct VoiceNoteButton: View {
-    @EnvironmentObject private var app: AppState
-    @State private var hovering = false
-
-    var body: some View {
-        Button {
-            SoundKit.play(.tabSwitch)
-            app.chooseAudioFiles()
-        } label: {
-            Image(systemName: "waveform.badge.plus")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(Tok.C.textSecondary)
-                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
-                .background(
-                    hovering ? Tok.C.surfaceRaised : Tok.C.surface,
-                    in: RoundedRectangle(cornerRadius: Tok.R.control, style: .continuous)
-                )
-                .emboss(Tok.R.control)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .disabled(app.isTranscribingFile)
-        .onHover { hovering = $0 }
-        .help("Transcribe a voice note or audio file — or drop one on this window")
-    }
-}
-
 /// "Transcribing “voice-note.opus” · 1 of 2" while a file runs.
 private struct FileJobStrip: View {
     let job: FileJob
@@ -445,5 +408,122 @@ private struct FileErrorStrip: View {
         .padding(Tok.S.s8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Tok.C.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: Tok.R.chip, style: .continuous))
+    }
+}
+
+/// Voice notes: drop a recording, get its text. Kept apart from dictations,
+/// so the Transcriptions list and ⌃⌥V stay about what you said live.
+struct VoiceNotesView: View {
+    @EnvironmentObject private var app: AppState
+    @State private var query = ""
+
+    private var results: [TranscriptRecord] {
+        let notes = app.transcripts.voiceNotes
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return notes }
+        return notes.filter {
+            $0.text.localizedCaseInsensitiveContains(trimmed)
+                || ($0.fileName?.localizedCaseInsensitiveContains(trimmed) ?? false)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: Tok.S.s12) {
+            VoiceNoteDropZone()
+
+            if let job = app.fileJob {
+                FileJobStrip(job: job)
+                    .transition(.opacity)
+            } else if let error = app.fileError {
+                FileErrorStrip(message: error) { app.fileError = nil }
+                    .transition(.opacity)
+            }
+
+            if !app.transcripts.voiceNotes.isEmpty {
+                SearchField(placeholder: "Search voice notes", text: $query)
+                if results.isEmpty {
+                    EmptyState(icon: "waveform", title: "Nothing matches",
+                               detail: "No voice note contains \u{201C}\(query)\u{201D}.")
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: Tok.S.s8) {
+                            ForEach(results, id: \.id) { record in
+                                TranscriptRow(record: record, accent: Tok.Brand.vermilion)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .padding(.bottom, Tok.S.s8)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            Footer(
+                count: app.transcripts.voiceNotes.count,
+                noun: ("voice note", "voice notes"),
+                action: app.transcripts.voiceNotes.isEmpty ? nil : ("Delete all", .delete, {
+                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll { $0.fileName != nil } }
+                })
+            )
+        }
+        .animation(Tok.M.listRow, value: results.count)
+        .animation(Tok.M.listRow, value: app.fileJob)
+    }
+}
+
+/// The drop target, with the two things a drop needs: another way in
+/// (Choose files…) and the language to hear it in.
+private struct VoiceNoteDropZone: View {
+    @EnvironmentObject private var app: AppState
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(spacing: Tok.S.s8) {
+            Image(systemName: "waveform.badge.plus")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(targeted ? Tok.Brand.vermilion : Tok.C.textSecondary)
+            Text(targeted ? "Release to transcribe" : "Drop voice notes here")
+                .tokType(Tok.T.tab)
+                .foregroundStyle(Tok.C.textPrimary)
+            Text("WhatsApp and Telegram (.opus), Voice Memos (.m4a), .mp3, .wav · up to 15 minutes · never uploaded")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: Tok.S.s12) {
+                TokTextButton(title: "Choose files\u{2026}", sound: .tabSwitch, bordered: true) {
+                    app.chooseAudioFiles()
+                }
+                .disabled(app.isTranscribingFile)
+                Picker("Transcribe as", selection: Binding(
+                    get: { app.dictationLanguage },
+                    set: { app.dictationLanguage = $0 }
+                )) {
+                    ForEach(SpeechLanguage.allCases, id: \.self) { language in
+                        Text(language.label).tag(language)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help("The language mode voice notes are heard in — the same one dictation uses")
+            }
+            .padding(.top, Tok.S.s4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Tok.S.s20)
+        .padding(.horizontal, Tok.S.s16)
+        .background(targeted ? Tok.C.surfaceRaised : Tok.C.surface,
+                    in: RoundedRectangle(cornerRadius: Tok.R.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Tok.R.card, style: .continuous)
+                .strokeBorder(targeted ? Tok.Brand.vermilion : Tok.C.textTertiary.opacity(0.5),
+                              style: StrokeStyle(lineWidth: targeted ? 2 : 1.2, dash: [6, 5]))
+        }
+        .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
+            MainWindowView.loadURLs(from: providers) { app.transcribeFiles($0) }
+            return true
+        }
+        .animation(Tok.M.hover, value: targeted)
     }
 }

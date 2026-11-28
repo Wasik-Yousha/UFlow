@@ -737,7 +737,7 @@ extension AppState {
     func pasteLastDictation() {
         permissionManager.refresh()
         guard pasteLastTask == nil, sessionTask == nil,
-              let text = transcripts.records.first?.text,
+              let text = transcripts.dictations.first?.text,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !IsSecureEventInputEnabled(),
               permissionManager.state.postEventGranted else {
@@ -798,7 +798,7 @@ extension AppState {
     var availableUpdate: UpdateChecker.Release? { updates.available }
 
     func transcribeFileRequested() {
-        NotificationCenter.default.post(name: .showTranscriptions, object: nil)
+        NotificationCenter.default.post(name: .showVoiceNotes, object: nil)
         chooseAudioFiles()
     }
 
@@ -832,7 +832,7 @@ extension AppState {
         permissionManager.openRelevantSettingsPane()
     }
 
-    var canPasteLastDictation: Bool { !transcripts.records.isEmpty }
+    var canPasteLastDictation: Bool { !transcripts.dictations.isEmpty }
 
     func pasteLastDictationRequested() {
         pasteLastDictation()
@@ -865,11 +865,16 @@ extension AppState {
                                  duration: duration, text: text, corrections: corrections)
             )
         }
+        transcripts.add(TranscriptRecord(
+            date: now.addingTimeInterval(-300), engine: "Voice note · Banglish", duration: 42.6,
+            text: "ami kalke office e jabo, tarpor report ta pathiye dibo. client er shathe kotha hoyeche, porer shoptahe meeting hobe.",
+            fileName: "WhatsApp Audio 2026-11-28 at 21.14.opus"))
         for entry in [
             DictionaryEntry(kind: .term, match: "Wispr Flow"),
             DictionaryEntry(kind: .term, match: "Parakeet"),
             DictionaryEntry(kind: .term, match: "Murmur"),
             DictionaryEntry(kind: .fix, match: "Vercell", replacement: "Vercel"),
+            DictionaryEntry(kind: .shortcut, match: "my address", replacement: "House 12, Road 5\nDhanmondi, Dhaka 1209"),
         ] where !dictionary.entries.contains(where: { $0.match == entry.match }) {
             dictionary.add(entry)
         }
@@ -961,8 +966,8 @@ final class UpdateChecker: ObservableObject {
 // MARK: - Voice notes (audio files)
 
 extension Notification.Name {
-    /// Brings the window forward on the Transcriptions tab.
-    static let showTranscriptions = Notification.Name("UFlow.showTranscriptions")
+    /// Brings the window forward on the Voice Notes tab.
+    static let showVoiceNotes = Notification.Name("UFlow.showVoiceNotes")
 }
 
 struct FileJob: Equatable {

@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Finder → Open With → UFlow, or a file dropped on the app icon.
     func application(_ application: NSApplication, open urls: [URL]) {
         showMainWindows()
-        NotificationCenter.default.post(name: .showTranscriptions, object: nil)
+        NotificationCenter.default.post(name: .showVoiceNotes, object: nil)
         AppState.shared.transcribeFiles(urls)
     }
 
@@ -245,7 +245,7 @@ enum Snapshot {
     static var isActive: Bool { path != nil }
 
     static var tab: MainWindowView.Tab {
-        ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] == "dictionary" ? .dictionary : .transcriptions
+        MainWindowView.Tab(rawValue: ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] ?? "") ?? .transcriptions
     }
 
     /// A level for the meter, so a still frame is not a dead needle.
