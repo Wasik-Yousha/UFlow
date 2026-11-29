@@ -595,7 +595,7 @@ final class AppSettings: ObservableObject {
         // Default is Fn held alone — the fewest possible moving parts.
         let storedTrigger = defaults.object(forKey: Key.trigger) as? Int ?? Self.noLetterSentinel
         triggerKeyCode = storedTrigger == Self.noLetterSentinel ? nil : storedTrigger
-        hotkeyMode = (defaults.string(forKey: Key.mode).flatMap(HotkeyMode.init(rawValue:))) ?? .toggle
+        hotkeyMode = (defaults.string(forKey: Key.mode).flatMap(HotkeyMode.init(rawValue:))) ?? .hold
         backend = (defaults.string(forKey: Key.backend).flatMap(BackendPreference.init(rawValue:))) ?? .automatic
         language = (defaults.string(forKey: Key.language).flatMap(SpeechLanguage.init(rawValue:))) ?? .english
         soundEnabled = defaults.object(forKey: Key.sound) as? Bool ?? true

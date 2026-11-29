@@ -60,6 +60,8 @@ final class AppState: ObservableObject, StatusInfoProvider {
     /// Microphone level, 0…1, republished from the audio tap. The meter view
     /// applies its own ballistics on top of this.
     @Published private(set) var level: Double = 0
+    /// True while the chosen hotkey is physically held, for Settings' test light.
+    @Published private(set) var hotkeyHeld = false
 
     /// Seconds since the current recording started; drives the counter.
     @Published private(set) var elapsed: TimeInterval = 0
@@ -117,6 +119,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
         hotkeyManager.onTriggerUp = { [weak self] in self?.handleTriggerUp() }
         hotkeyManager.onArm = { [weak self] in self?.armMicrophone() }
         hotkeyManager.onDisarm = { [weak self] in self?.disarmMicrophone() }
+        hotkeyManager.onKeysHeldChange = { [weak self] held in self?.hotkeyHeld = held }
         hotkeyManager.setTrigger(settings.hotkeyTrigger)
 
         // SwiftUI does not observe nested ObservableObjects, so a new
@@ -185,6 +188,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
     }
 
     var hotkeyDescription: String { settings.hotkeyTrigger.displayName }
+
+    /// Whether the key listener is running (it needs Input Monitoring).
+    var hotkeyInstalled: Bool { hotkeyManager.isInstalled }
 
     // MARK: - Bootstrap
 
