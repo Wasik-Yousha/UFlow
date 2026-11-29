@@ -237,6 +237,9 @@ enum BackendPreference: String, CaseIterable, Codable, Sendable {
 /// Bangla script.
 enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     case english
+    /// One mode for both: English sentences go to Apple's English model,
+    /// anything with Bangla to the Bangla model (Indic-Transcribe-Flex).
+    case auto
     case banglish
     case bangla
     case banglaOnly
@@ -245,12 +248,16 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
 
     /// Apple's English model listens alongside Whisper and takes the
     /// sentences that were spoken in English.
-    var usesEnglishCompanion: Bool { self == .banglish || self == .bangla }
+    var usesEnglishCompanion: Bool { self == .banglish || self == .bangla || self == .auto }
+
+    /// Runs on the Bangla-only model (Flex on macOS 15+), not the code-switch one.
+    var usesBanglaModel: Bool { self == .banglaOnly || self == .auto }
 
     /// Caption on the recording HUD.
     var shortLabel: String {
         switch self {
         case .english: "EN"
+        case .auto: "Auto"
         case .banglish: "Banglish"
         case .bangla: "EN+বাংলা"
         case .banglaOnly: "বাংলা"
@@ -260,6 +267,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     var label: String {
         switch self {
         case .english: "English"
+        case .auto: "Automatic (English + Bangla)"
         case .banglish: "English + Banglish"
         case .bangla: "English + Bangla"
         case .banglaOnly: "Bangla"
@@ -269,6 +277,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     var detail: String {
         switch self {
         case .english: "Apple's streaming model. Fastest; English only."
+        case .auto: "Speak English, Bangla or both — no switching. English sentences are typed by Apple's English model the moment you let go; anything with Bangla goes to Indic-Transcribe-Flex, the most accurate Bangla model we measured, and is typed in Bangla script (English words inside a Bangla sentence too, like \"প্রম্পট\"). One-time 1.1 GB download (macOS 15 and later)."
         case .banglish: "English words stay English and Bangla is typed as Banglish, even in the same sentence (\"My name is Yusha mane amar nam iusha\"). One-time 539 MB download; text appears a moment after you let go."
         case .bangla: "English words stay English and Bangla is typed in Bangla script, even in the same sentence (\"My name is Yusha মানে আমার নাম ইউশা\"). One-time 539 MB download; text appears a moment after you let go."
         case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). Uses Indic-Transcribe-Flex, the most accurate Bangla model we measured: one-time 1.1 GB download (macOS 15 and later; 640 MB Whisper model on macOS 14). Text appears a moment after you let go."
@@ -455,7 +464,7 @@ actor SpeechEngine {
     /// modes: the code-switch model, the only one that keeps English words in
     /// English letters mid-sentence.
     private func whisperEngine(for language: SpeechLanguage) -> any BanglaRecognizer {
-        guard language == .banglaOnly else { return banglishWhisper }
+        guard language.usesBanglaModel else { return banglishWhisper }
         if let flex, !flexFailed { return flex }
         return banglaWhisper
     }
@@ -851,6 +860,40 @@ actor SpeechEngine {
             FileHandle.standardError.write(Data("WORDS\tmean=\(english.confidence.map { String(format: "%.3f", $0) } ?? "-")\tunheard=\(String(format: "%.2f", unheard))\t\(words)\n".utf8))
         }
         #endif
+        // Automatic mode: the Bangla model writes English speech in Bangla
+        // script too, so "Whisper heard Bangla" can't tell the languages
+        // apart. Apple's own certainty does: on English clips its mean word
+        // confidence was 0.76–0.97 with ≥ 82% of words confident; on Bangla
+        // and mixed clips 0.19–0.39 and ≤ 33%, or with speech it wrote no
+        // word for.
+        if mode == .auto {
+            let unheard = Self.unheardSpeechSeconds(samples, spans: english.spans)
+            if Self.autoIsEnglish(english, unheard: unheard) {
+                whisper.cancel()
+                Log.speech.info("Auto: English (Apple sure, unheard \(unheard, privacy: .public) s)")
+                return english.text
+            }
+            if let confidence = english.confidence, confidence >= Self.shortEnglishConfidence,
+               await Self.isShortEnglish(english.text) {
+                whisper.cancel()
+                Log.speech.info("Auto: short English reply")
+                return english.text
+            }
+            let heard = await whisper.value
+            // Short replies ("Got it" at 0.61) are where Apple's confidence
+            // says least. The Bangla model writes English speech as English
+            // sounds in Bangla script ("গ্যারেট"); read back in Latin letters,
+            // that sounds like Apple's words when the speech was English.
+            if english.words.count <= 4, (english.confidence ?? 0) >= 0.45,
+               await Self.allRealEnglish(english.text),
+               EnglishSpelling.similarity(EnglishSpelling.key(BanglaRomanizer.apply(to: heard)),
+                                          EnglishSpelling.key(english.text)) >= 0.5 {
+                Log.speech.info("Auto: short English (sounds like the Bangla model's text)")
+                return english.text
+            }
+            Log.speech.info("Auto: Bangla model (Apple confidence \(english.confidence ?? -1, privacy: .public))")
+            return route(heard: heard, english: english, mode: mode)
+        }
         if let confidence = english.confidence, confidence >= Self.englishConfidence, !english.text.isEmpty {
             // Apple is sure — about the words it understood. Bangla inside an
             // English sentence it silently drops ("I will send the report
@@ -891,6 +934,13 @@ actor SpeechEngine {
         }
         Log.speech.info("Routed to Whisper (Apple confidence \(english.confidence ?? -1, privacy: .public), \(english.words.count, privacy: .public) words)")
         return route(heard: await whisper.value, english: english, mode: mode)
+    }
+
+    /// Automatic mode's English test (see `pick`).
+    static func autoIsEnglish(_ e: AppleTranscript, unheard: Double) -> Bool {
+        guard let mean = e.confidence, !e.text.isEmpty, !e.words.isEmpty else { return false }
+        let sure = Double(e.words.filter { $0.confidence >= 0.5 }.count) / Double(e.words.count)
+        return mean >= 0.70 && sure >= 0.75 && unheard < unheardSpeech
     }
 
     /// A word Apple is less sure of than this, before the sentence's last
@@ -990,6 +1040,20 @@ actor SpeechEngine {
 
     /// 1–3 words, every one a real English word and none a Bangla lookalike.
     @MainActor
+    /// Every word a real English word and none a Bangla look-alike ("bolo").
+    static func allRealEnglish(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+            .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !words.isEmpty else { return false }
+        let checker = NSSpellChecker.shared
+        return words.allSatisfy { word in
+            !banglaLookalikes.contains(word) && word.unicodeScalars.allSatisfy { $0.isASCII }
+                && checker.checkSpelling(of: word, startingAt: 0, language: "en", wrap: false,
+                                         inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        }
+    }
+
     static func isShortEnglish(_ text: String) -> Bool {
         let words = text.split(whereSeparator: \.isWhitespace)
             .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
@@ -1026,6 +1090,11 @@ actor SpeechEngine {
     }
 
     private func routeChoice(heard: String, english: AppleTranscript, mode: SpeechLanguage) -> String {
+        // Automatic mode decided in `pick`; the Bangla model's text stands,
+        // even empty (a "হ্যাঁ" Apple heard as "And." at 0.11 stays out). It
+        // writes English words in Bangla script by design (like Gemini), so
+        // re-spelling with Apple's words would duplicate them.
+        if mode == .auto { return heard }
         let hasBangla = heard.unicodeScalars.contains { (0x0980...0x09FF).contains($0.value) }
         if !hasBangla, !english.text.isEmpty { return english.text }
         return EnglishSpelling.apply(to: heard, apple: english.words, realEnglish: english.realEnglish)

@@ -317,6 +317,22 @@ enum CorrectionEngine {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
 
+        // Automatic mode's English test, on the Apple numbers measured for real clips.
+        func apple(_ pairs: [(String, Double)]) -> AppleTranscript {
+            let words = pairs.map { AppleWord(text: $0.0, confidence: $0.1) }
+            return AppleTranscript(text: pairs.map(\.0).joined(separator: " "),
+                                   confidence: pairs.map(\.1).reduce(0, +) / Double(pairs.count), words: words)
+        }
+        let englishClip = apple([("Push", 0.17), ("the", 0.79), ("latest", 0.90), ("changes", 0.96), ("to", 0.93),
+                                 ("GitHub", 0.92), ("and", 0.84), ("open", 0.97), ("a", 0.98), ("poll", 0.78), ("request.", 0.44)])
+        let banglaClip = apple([("Walekum", 0.51), ("Assalam,", 0.40), ("Armadullah,", 0.30)])
+        let mixedClip = apple([("Okay,", 0.72), ("so", 0.69), ("the", 0.99), ("plan", 0.99), ("is...", 0.39), ("Kalki", 0.14),
+                               ("Shokale", 0.12), ("report,", 0.12), ("Tota,", 0.03), ("Batha,", 0.07)])
+        assert(SpeechEngine.autoIsEnglish(englishClip, unheard: 0), "English clip sent to the Bangla model")
+        assert(!SpeechEngine.autoIsEnglish(banglaClip, unheard: 0.82), "Bangla clip typed as English")
+        assert(!SpeechEngine.autoIsEnglish(mixedClip, unheard: 0), "mixed clip typed as English")
+        assert(!SpeechEngine.autoIsEnglish(englishClip, unheard: 1.0), "unheard speech ignored")
+
         // Chunker: cut in the middle of a real pause, never before minChunk,
         // never inside speech.
         let rate = 16_000

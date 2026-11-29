@@ -74,7 +74,7 @@ final class WhisperEngine: BanglaRecognizer, @unchecked Sendable {
 
     /// ponytail: fixed at the Handy/OpenWhispr default; make it a setting if
     /// someone wants the model pinned in memory.
-    private static let idleUnloadDelay: TimeInterval = 5 * 60
+    private static let idleUnloadDelay: TimeInterval = MemoryTier.isSmall ? 90 : 5 * 60
 
     private let model: Model
     private var modelFile: URL {
@@ -482,7 +482,7 @@ final class FlexEngine: BanglaRecognizer, @unchecked Sendable {
     private static let encoderFrames = 3001, encoderStates = 376, cacheLength = 320
     private static let maxTokens = 300
     private static let negative: Float = -1e4
-    private static let idleUnloadDelay: TimeInterval = 5 * 60
+    private static let idleUnloadDelay: TimeInterval = MemoryTier.isSmall ? 90 : 5 * 60
 
     private var directory: URL {
         Store.directory.appendingPathComponent("models/indic-transcribe-flex-int8", isDirectory: true)
@@ -728,4 +728,9 @@ final class FlexEngine: BanglaRecognizer, @unchecked Sendable {
         }
         return best
     }
+}
+
+/// Macs under 16 GB free models sooner when idle.
+enum MemoryTier {
+    static let isSmall = ProcessInfo.processInfo.physicalMemory < 15 * 1_073_741_824
 }
