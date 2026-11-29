@@ -317,6 +317,10 @@ enum CorrectionEngine {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
 
+        // Kept recordings are valid 16 kHz mono 16-bit WAV.
+        let wav = Recordings.wav([0, 1, -1, 0.5])
+        assert(wav.count == 44 + 8 && wav.prefix(4) == Data("RIFF".utf8) && wav[8..<12] == Data("WAVE".utf8), "bad WAV header")
+
         // Automatic mode's English test, on the Apple numbers measured for real clips.
         func apple(_ pairs: [(String, Double)]) -> AppleTranscript {
             let words = pairs.map { AppleWord(text: $0.0, confidence: $0.1) }

@@ -156,8 +156,8 @@ private struct TranscriptRow: View {
                         .opacity(hovering ? 1 : 0.35)
                 }
 
-                if !record.text.isEmpty {
-                    Text(record.text)
+                if !record.displayText.isEmpty {
+                    Text(record.displayText)
                         .tokType(Tok.T.body)
                         .foregroundStyle(Tok.C.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -185,7 +185,7 @@ private struct TranscriptRow: View {
 
     private func copy() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(record.text, forType: .string)
+        NSPasteboard.general.setString(record.displayText, forType: .string)
         justCopied = true
         Task {
             try? await Task.sleep(for: .seconds(1.4))
@@ -237,14 +237,16 @@ private struct CorrectionStrip: View {
 private struct RowMenu: View {
     @EnvironmentObject private var app: AppState
     let record: TranscriptRecord
+    @State private var correcting = false
 
     var body: some View {
         Menu {
             Button("Copy text") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(record.text, forType: .string)
+                NSPasteboard.general.setString(record.displayText, forType: .string)
                 SoundKit.play(.copy)
             }
+            Button(record.correctedText == nil ? "Correct text\u{2026}" : "Edit correction\u{2026}") { correcting = true }
             Divider()
             Button("Delete", role: .destructive) {
                 SoundKit.play(.delete)
@@ -261,6 +263,56 @@ private struct RowMenu: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 20)
+        .sheet(isPresented: $correcting) {
+            CorrectionSheet(record: record) { app.transcripts.setCorrection($0, for: record.id) }
+        }
+    }
+}
+
+/// "Correct text…": what the dictation should have said. Kept with the
+/// entry (and its recording, when recordings are kept) as the right answer
+/// for measuring UFlow on your own speech.
+private struct CorrectionSheet: View {
+    let record: TranscriptRecord
+    let save: (String?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+
+    init(record: TranscriptRecord, save: @escaping (String?) -> Void) {
+        self.record = record
+        self.save = save
+        _text = State(initialValue: record.displayText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s12) {
+            Text("Correct text")
+                .tokType(Tok.T.tab)
+                .foregroundStyle(Tok.C.textPrimary)
+            Text(record.audioFile == nil
+                 ? "Write what you actually said. It replaces the text shown and copied here."
+                 : "Write exactly what you said. Together with this dictation's recording it becomes a test case, so every UFlow change is measured on your own speech. Stays on your Mac.")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.system(size: 14))
+                .scrollContentBackground(.hidden)
+                .padding(Tok.S.s8)
+                .frame(minHeight: 120)
+                .background(Tok.C.field, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+            HStack {
+                if record.correctedText != nil {
+                    Button("Remove correction") { save(nil); dismiss() }
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save(text); SoundKit.play(.add); dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(Tok.S.s20)
+        .frame(width: 480)
+        .background(Tok.C.appBg)
     }
 }
 

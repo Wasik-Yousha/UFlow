@@ -188,6 +188,24 @@ struct SettingsView: View {
                 Text("When you fix a word UFlow misheard right after dictating — \u{201C}cloud code\u{201D} to \u{201C}Claude Code\u{201D} — it suggests a correction in the Dictionary tab for you to add or dismiss. To spot the fix it reads the text field once after pasting and again about 25 seconds later, or when you next dictate. Only the corrected word pairs are kept, never the text around them, and nothing leaves your Mac. Password fields are never read. Uses the Accessibility permission.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+
+                Toggle("Keep recordings to improve accuracy", isOn: Binding(
+                    get: { app.settings.keepRecordings },
+                    set: { app.settings.keepRecordings = $0 }
+                ))
+                Text("Saves each dictation's audio on this Mac, next to its text. When something comes out wrong, choose \u{201C}Correct text\u{2026}\u{201D} on it in Transcriptions: the recording and your correction become a test case, so accuracy is measured on your own voice. The newest \(Recordings.limit) are kept; deleting an entry deletes its recording. Never uploaded.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                LabeledContent("Recordings") {
+                    HStack(spacing: 8) {
+                        Text("\(Recordings.count)").monospacedDigit().foregroundStyle(.secondary)
+                        Button("Show") {
+                            try? FileManager.default.createDirectory(at: Recordings.directory, withIntermediateDirectories: true)
+                            NSWorkspace.shared.open(Recordings.directory)
+                        }
+                        Button("Delete All") { Recordings.deleteAll() }
+                    }
+                }
             }
         }
         .formStyle(.grouped)

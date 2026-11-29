@@ -149,6 +149,14 @@ final class AppState: ObservableObject, StatusInfoProvider {
             }
             .store(in: &cancellables)
 
+        settings.$keepRecordings
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                Task { await self.engine.setKeepRecordings(enabled) }
+            }
+            .store(in: &cancellables)
+
         settings.$dropPadding
             .removeDuplicates()
             .sink { [weak self] enabled in
@@ -690,13 +698,18 @@ final class AppState: ObservableObject, StatusInfoProvider {
                 return
             }
 
+            let recordID = UUID()
+            let audio = settings.keepRecordings ? await engine.takeLastRecording() : nil
             transcripts.add(
                 TranscriptRecord(
+                    id: recordID,
                     date: startedAt,
                     engine: engineName,
                     duration: Date().timeIntervalSince(startedAt),
                     text: finalText,
-                    corrections: corrections
+                    corrections: corrections,
+                    audioFile: audio.flatMap { Recordings.save($0, id: recordID) },
+                    mode: settings.language.rawValue
                 )
             )
             if !corrections.isEmpty {
@@ -745,7 +758,7 @@ extension AppState {
     func pasteLastDictation() {
         permissionManager.refresh()
         guard pasteLastTask == nil, sessionTask == nil,
-              let text = transcripts.dictations.first?.text,
+              let text = transcripts.dictations.first?.displayText,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !IsSecureEventInputEnabled(),
               permissionManager.state.postEventGranted else {

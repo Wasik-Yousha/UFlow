@@ -328,6 +328,8 @@ actor SpeechEngine {
         let language: SpeechLanguage
         /// Long Bangla dictations: Whisper already working on earlier pauses.
         let chunker: WhisperChunker?
+        /// English mode with "Keep recordings" on: the audio at 16 kHz mono.
+        let archive: SampleCollector?
     }
 
     // Preparation results (launch time).
@@ -360,6 +362,19 @@ actor SpeechEngine {
     private var chunkWhileTalking = true
 
     func setChunkWhileTalking(_ enabled: Bool) { chunkWhileTalking = enabled }
+
+    /// "Keep recordings to improve accuracy" (off by default): the last
+    /// dictation's audio, 16 kHz mono, for AppState to save beside its text.
+    private var keepRecordings = false
+    private var lastRecording: [Float]?
+
+    func setKeepRecordings(_ enabled: Bool) { keepRecordings = enabled; if !enabled { lastRecording = nil } }
+
+    /// The audio of the dictation just collected, once.
+    func takeLastRecording() -> [Float]? {
+        defer { lastRecording = nil }
+        return lastRecording
+    }
 
     private func makeChunker(for collector: SampleCollector, mode: SpeechLanguage) -> WhisperChunker? {
         chunkWhileTalking ? WhisperChunker(engine: whisperEngine(for: mode), collector: collector) : nil
@@ -728,9 +743,13 @@ actor SpeechEngine {
         }
 
         // Bangla modes: Whisper hears the same buffers, at its own 16 kHz mono.
+        // English mode keeps that copy only when recordings are kept.
+        lastRecording = nil
+        let archive: SampleCollector? = keepRecordings && collector == nil ? SampleCollector() : nil
+        let monoSink = collector ?? archive
         let whisperFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
                                           channels: 1, interleaved: false)!
-        let whisperConverter = collector != nil && whisperFormat != hardwareFormat
+        let whisperConverter = monoSink != nil && whisperFormat != hardwareFormat
             ? AVAudioConverter(from: hardwareFormat, to: whisperFormat) : nil
 
         // Lightweight realtime tap: convert the buffer and yield it onward.
@@ -738,9 +757,9 @@ actor SpeechEngine {
         // Audio captured before this point is replayed first, in order.
         capture.attach { buffer in
             onLevel?(Self.normalizedLevel(of: buffer))
-            if let collector, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
+            if let monoSink, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
                let channel = mono.floatChannelData?[0] {
-                collector.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
+                monoSink.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
             }
             if recognizer.append(buffer) { counter.count += 1 }
         }
@@ -754,7 +773,8 @@ actor SpeechEngine {
             yielded: counter,
             collector: collector,
             language: language,
-            chunker: collector.flatMap { makeChunker(for: $0, mode: language) }
+            chunker: collector.flatMap { makeChunker(for: $0, mode: language) },
+            archive: archive
         )
         Log.speech.info("Recording started")
     }
@@ -833,13 +853,18 @@ actor SpeechEngine {
     private func collectScript() async -> String {
         if let session = whisperSession { return await stopWhisperRecording(session) }
         guard let session = activeSession else { return "" }
-        guard let collector = session.collector else { return await finishApple(session).text }
+        guard let collector = session.collector else {
+            let text = await finishApple(session).text
+            if let archive = session.archive { lastRecording = archive.drain() }
+            return text
+        }
 
         // Bangla modes: Whisper starts on the recording while Apple finalizes.
         // Apple is done first; when it is sure the speech was English its text
         // goes out without waiting for Whisper.
         session.capture.stop()
         let samples = collector.drain()
+        if keepRecordings { lastRecording = samples }
         let mode = session.language
         let cue = cueRanges(in: session.capture)
         cues = []
@@ -1266,7 +1291,9 @@ actor SpeechEngine {
         whisperSession = nil
         let cue = cueRanges(in: session.capture)
         cues = []
-        let heard = await transcribeWhisper(session.collector.drain(), chunker: session.chunker,
+        let samples = session.collector.drain()
+        if keepRecordings { lastRecording = samples }
+        let heard = await transcribeWhisper(samples, chunker: session.chunker,
                                             mode: session.language, ignoring: cue)
         return route(heard: heard, english: AppleTranscript(), mode: session.language)
     }
