@@ -185,10 +185,10 @@ final class AppState: ObservableObject, StatusInfoProvider {
         cleanup.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
-        settings.$cleanupEnabled.combineLatest(cleanup.$active)
-            .sink { [weak self] enabled, active in
+        settings.$cleanupEnabled.combineLatest(cleanup.$active, settings.$polishCleanup)
+            .sink { [weak self] enabled, active, polish in
                 guard let self else { return }
-                let cleaner = enabled ? active.map { TextCleaner(llm: $0) } : nil
+                let cleaner = enabled ? active.map { TextCleaner(llm: $0, polish: polish) } : nil
                 if cleaner == nil { active?.unload() }
                 Task { await self.engine.setCleaner(cleaner) }
             }

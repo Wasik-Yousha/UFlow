@@ -220,6 +220,15 @@ private struct CleanupSection: View {
             ))
             .disabled(!cleanup.isReady)
 
+            Toggle("Polish like an editor", isOn: Binding(
+                get: { app.settings.polishCleanup },
+                set: { app.settings.polishCleanup = $0 }
+            ))
+            .disabled(!cleanup.isReady)
+            Text("Cuts filler, padding and abandoned starts and keeps only your corrections (\u{201C}পাঁচটায় না না ছয়টায়\u{201D} → \u{201C}ছয়টায়\u{201D}), like Wispr or Gemini — but every word it keeps is exactly the word you said, in your own dialect, and it can never drop না/not, a number or a name. Off: only obvious slips are removed.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
             Toggle("Leave out spoken padding", isOn: Binding(
                 get: { app.settings.dropPadding },
                 set: { app.settings.dropPadding = $0 }

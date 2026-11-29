@@ -576,6 +576,7 @@ final class AppSettings: ObservableObject {
         static let checkForUpdates = "ui.checkForUpdates"
         static let chunkWhileTalking = "engine.chunkWhileTalking"
         static let dropPadding = "cleanup.dropPadding"
+        static let polishCleanup = "cleanup.polish"
     }
 
     private let defaults = UserDefaults.standard
@@ -616,6 +617,12 @@ final class AppSettings: ObservableObject {
     /// (`AppStyle`). On by default; works with or without the clean-up model.
     @Published var formatForApp: Bool {
         didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
+    }
+
+    /// Clean-up polishes like an editor (filler, padding, abandoned starts
+    /// cut; meaning checked). Off: only proven slips go.
+    @Published var polishCleanup: Bool {
+        didSet { defaults.set(polishCleanup, forKey: Key.polishCleanup) }
     }
 
     /// Spoken padding ("আচ্ছা শোনো, তোমাকে একটা কথা বলি…") is left out.
@@ -673,6 +680,7 @@ final class AppSettings: ObservableObject {
         checkForUpdates = defaults.object(forKey: Key.checkForUpdates) as? Bool ?? true
         chunkWhileTalking = defaults.object(forKey: Key.chunkWhileTalking) as? Bool ?? true
         dropPadding = defaults.object(forKey: Key.dropPadding) as? Bool ?? true
+        polishCleanup = defaults.object(forKey: Key.polishCleanup) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system

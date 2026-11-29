@@ -46,3 +46,27 @@ Results on 2026-11-24:
 | gemma4:12b | 53/56 | 0 |
 
 The 56 cases are `cases.json` plus `heldout.json`.
+
+## Polish (2026-11-29)
+
+`polish.py` is the reference for the default clean-up: closer to Wispr/Gemini
+than `guard.py`. Spoken padding goes by rule first; the model may then delete
+filler and abandoned starts; `polish_project` lets a deletion stand unless it
+holds a negation, number or name (or a correction marker) without a proven
+correction; a word the model changed reverts to the spoken word, an added
+word is dropped. The Swift port is `CleanupGuard.polish`.
+
+```sh
+llama-server --jinja -m gemma-4-E4B-it-Q4_0.gguf --port 18090 --chat-template-kwargs '{"enable_thinking":false}'
+python3 -I polish.py 18090 E4B                        # polish.json
+python3 -I polish.py 18090 E4B polish_heldout.json    # written after tuning
+```
+
+| Model | polish.json (24) | polish_heldout.json (14) | WRONG | Median (app, M4 Pro) |
+|:--|:--|:--|:--|:--|
+| E2B | 22 | 11 | 0 | 0.15 s |
+| E4B | 21 | 13 | 0 | 0.25 s |
+| 12B | 23 | 14 | 0 | 0.56 s |
+
+A grade is WRONG when a word the right answer keeps from the speech is lost,
+or a word not spoken appears. It must stay 0.

@@ -1,0 +1,16 @@
+[
+ {"kind":"padding","said":"আচ্ছা শুনো আপনাকে একটা কথা বলি কালকের মিটিংটা ক্যান্সেল হয়ে গেছে","want":"কালকের মিটিংটা ক্যান্সেল হয়ে গেছে।"},
+ {"kind":"padding","said":"দোস্ত ব্যাপারটা হচ্ছে যে আমার ল্যাপটপটা নষ্ট হয়ে গেছে","want":"দোস্ত, আমার ল্যাপটপটা নষ্ট হয়ে গেছে।"},
+ {"kind":"correction","said":"পেমেন্টটা দশ হাজার না না বারো হাজার টাকা হবে","want":"পেমেন্টটা বারো হাজার টাকা হবে।"},
+ {"kind":"correction","said":"আমি বুধবারে আসবো সরি বৃহস্পতিবারে আসবো","want":"আমি বৃহস্পতিবারে আসবো।"},
+ {"kind":"correction","said":"ফাইলটা মানে প্রেজেন্টেশন ফাইলটা পাঠায় দিও","want":"প্রেজেন্টেশন ফাইলটা পাঠায় দিও।"},
+ {"kind":"stutter","said":"ও ও আজকে আসবে না","want":"ও আজকে আসবে না।"},
+ {"kind":"keep","said":"আমি তো বলছিলাম এইটা হবে না তুমি শুনো নাই","want":"আমি তো বলছিলাম এইটা হবে না, তুমি শুনো নাই।"},
+ {"kind":"keep","said":"খাওয়া দাওয়া করছো নাকি এখনো করো নাই","want":"খাওয়া দাওয়া করছো নাকি এখনো করো নাই?"},
+ {"kind":"negation","said":"এই মাসে বেতন দিতে পারবো না পরের মাসে দিবো","want":"এই মাসে বেতন দিতে পারবো না, পরের মাসে দিবো।"},
+ {"kind":"names","said":"তানভীর আর নুসরাত কালকে চট্টগ্রাম যাবে","want":"তানভীর আর নুসরাত কালকে চট্টগ্রাম যাবে।"},
+ {"kind":"mixed","said":"আমাদের ওয়েবসাইটের ডিজাইনটা আরেকটু ক্লিন করতে হবে আর লোডিং স্পিডটাও বাড়াতে হবে","want":"আমাদের ওয়েবসাইটের ডিজাইনটা আরেকটু ক্লিন করতে হবে, আর লোডিং স্পিডটাও বাড়াতে হবে।"},
+ {"kind":"english","said":"um so the thing is we can't launch on Monday because the payment gateway isn't ready","want":"We can't launch on Monday because the payment gateway isn't ready."},
+ {"kind":"english","said":"please call me back at three I mean at four thirty","want":"Please call me back at four thirty."},
+ {"kind":"english","said":"I'll send the invoice tomorrow and the contract on Friday","want":"I'll send the invoice tomorrow and the contract on Friday."}
+]

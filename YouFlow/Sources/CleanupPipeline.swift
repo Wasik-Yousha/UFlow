@@ -11,6 +11,11 @@ import Foundation
 /// past the budget, the text goes through exactly as transcribed.
 struct TextCleaner: Sendable {
     let llm: LocalLLM
+    /// Polish (Settings → Clean-up, on by default): the model may also cut
+    /// filler, padding and abandoned starts, checked by `CleanupGuard.polish`
+    /// (tools/cleanup-eval/polish.py). Off: the conservative pass — only
+    /// proven slips go.
+    var polish = true
 
     /// Below this many words there is nothing to clean but punctuation, and a
     /// one- or two-word reply ("ok", "thik ache") is better left as said.
@@ -78,12 +83,34 @@ struct TextCleaner: Sendable {
         }
         let started = ContinuousClock.now
         let budget = override ?? Self.budget(words: words)
-        guard let pass1 = await llm.generate(system: CleanupPrompts.system, shots: CleanupPrompts.shots,
+        guard let pass1 = await llm.generate(system: polish ? CleanupPrompts.polishSystem : CleanupPrompts.system,
+                                             shots: polish ? CleanupPrompts.polishShots : CleanupPrompts.shots,
                                              user: text, timeout: budget) else {
             Log.speech.info("Clean-up gave no usable answer in time — text kept as transcribed")
             return text
         }
         let raw = CleanupPrompts.pass1Output(pass1)
+
+        if polish {
+            // polish.py: the polish check, or the conservative projection when
+            // the model cut too much; then questions, then the English layout
+            // pass on the polished words.
+            let polished = CleanupGuard.fixQuestions(CleanupGuard.polish(spoken: text, model: raw)
+                                                     ?? CleanupGuard.project(spoken: text, model: raw))
+            var layoutRaw: String?
+            if layout, let request = CleanupGuard.layoutRequest(spoken: polished, cleanRaw: polished) {
+                let left = budget - (ContinuousClock.now - started)
+                if left > .milliseconds(200),
+                   let pass2 = await llm.generate(system: CleanupPrompts.layoutSystem, shots: CleanupPrompts.layoutShots,
+                                                  user: request, timeout: left) {
+                    layoutRaw = CleanupPrompts.layoutOutput(pass2)
+                }
+            }
+            let final = layoutRaw == nil ? polished
+                : CleanupGuard.finalize(spoken: polished, cleanRaw: polished, layoutRaw: layoutRaw)
+            Log.speech.info("Polish done in \(String(describing: ContinuousClock.now - started), privacy: .public)")
+            return final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : final
+        }
 
         var layoutRaw: String?
         if layout, let request = CleanupGuard.layoutRequest(spoken: text, cleanRaw: raw) {

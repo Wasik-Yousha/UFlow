@@ -478,7 +478,8 @@ enum CleanupRun {
                 print("model \(model.rawValue) is not downloaded or failed to load")
                 await MainActor.run { NSApp.terminate(nil) }; return
             }
-            let cleaner = TextCleaner(llm: llm)
+            let polish = ProcessInfo.processInfo.environment["UFLOW_POLISH"] != "off"
+            let cleaner = TextCleaner(llm: llm, polish: polish)
             var rows: [[String: Any]] = []
             for path in args.dropFirst(2) {
                 guard let data = FileManager.default.contents(atPath: path),
@@ -488,7 +489,7 @@ enum CleanupRun {
                 for c in cases {
                     guard let said = c["said"] as? String else { continue }
                     let started = ContinuousClock.now
-                    let final = await cleaner.clean(said)
+                    let final = await cleaner.clean(polish ? PaddingFilter.apply(to: said) : said)
                     let d = ContinuousClock.now - started
                     var row = c
                     row["final"] = final
