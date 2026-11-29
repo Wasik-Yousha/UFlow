@@ -214,6 +214,14 @@ private struct CleanupSection: View {
             ))
             .disabled(!cleanup.isReady)
 
+            Toggle("Leave out spoken padding", isOn: Binding(
+                get: { app.settings.dropPadding },
+                set: { app.settings.dropPadding = $0 }
+            ))
+            Text("\u{201C}আচ্ছা শোনো, তোমাকে একটা কথা বলি, সেটা হচ্ছে যে — কালকে আমাদের একটা event আছে\u{201D} is typed as \u{201C}কালকে আমাদের একটা event আছে\u{201D}. Also \u{201C}the thing is\u{201D}, \u{201C}let me tell you something\u{201D}. Only removes these phrases, never changes a word. Works without the clean-up model.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
             Toggle("Format for the app I'm in", isOn: Binding(
                 get: { app.settings.formatForApp },
                 set: { app.settings.formatForApp = $0 }

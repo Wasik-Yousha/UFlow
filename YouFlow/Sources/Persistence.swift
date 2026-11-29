@@ -575,6 +575,7 @@ final class AppSettings: ObservableObject {
         static let formatForApp = "cleanup.formatForApp"
         static let checkForUpdates = "ui.checkForUpdates"
         static let chunkWhileTalking = "engine.chunkWhileTalking"
+        static let dropPadding = "cleanup.dropPadding"
     }
 
     private let defaults = UserDefaults.standard
@@ -615,6 +616,11 @@ final class AppSettings: ObservableObject {
     /// (`AppStyle`). On by default; works with or without the clean-up model.
     @Published var formatForApp: Bool {
         didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
+    }
+
+    /// Spoken padding ("আচ্ছা শোনো, তোমাকে একটা কথা বলি…") is left out.
+    @Published var dropPadding: Bool {
+        didSet { defaults.set(dropPadding, forKey: Key.dropPadding) }
     }
 
     /// Bangla modes: Whisper starts on long dictations at each pause.
@@ -666,6 +672,7 @@ final class AppSettings: ObservableObject {
         formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
         checkForUpdates = defaults.object(forKey: Key.checkForUpdates) as? Bool ?? true
         chunkWhileTalking = defaults.object(forKey: Key.chunkWhileTalking) as? Bool ?? true
+        dropPadding = defaults.object(forKey: Key.dropPadding) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system

@@ -149,6 +149,14 @@ final class AppState: ObservableObject, StatusInfoProvider {
             }
             .store(in: &cancellables)
 
+        settings.$dropPadding
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                Task { await self.engine.setDropPadding(enabled) }
+            }
+            .store(in: &cancellables)
+
         settings.$chunkWhileTalking
             .removeDuplicates()
             .sink { [weak self] enabled in

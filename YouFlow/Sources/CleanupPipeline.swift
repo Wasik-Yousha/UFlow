@@ -64,7 +64,8 @@ struct TextCleaner: Sendable {
 
     /// `layout`: false where lists and paragraphs don't belong (code editors,
     /// terminals — see `AppStyle`); the second pass is then never run.
-    func clean(_ text: String, layout: Bool = true) async -> String {
+    /// `budget`: overrides the length-scaled limit (voice notes, where nobody waits).
+    func clean(_ text: String, layout: Bool = true, budget override: Duration? = nil) async -> String {
         let words = text.split(whereSeparator: \.isWhitespace).count
         guard words >= Self.minimumWords, llm.isDownloaded else { return text }
         guard Self.mightNeedCleanup(text, layout: layout) else {
@@ -76,7 +77,7 @@ struct TextCleaner: Sendable {
             return text
         }
         let started = ContinuousClock.now
-        let budget = Self.budget(words: words)
+        let budget = override ?? Self.budget(words: words)
         guard let pass1 = await llm.generate(system: CleanupPrompts.system, shots: CleanupPrompts.shots,
                                              user: text, timeout: budget) else {
             Log.speech.info("Clean-up gave no usable answer in time — text kept as transcribed")

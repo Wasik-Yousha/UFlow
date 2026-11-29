@@ -1011,11 +1011,20 @@ actor SpeechEngine {
     /// Last steps on the spoken-script transcript: fillers out, then the
     /// clean-up model (which works best on Bangla script, before
     /// romanization, and never sees Banglish), then Banglish romanization.
-    private func finish(_ script: String, mode: SpeechLanguage, layout: Bool = true) async -> String {
+    /// Spoken padding ("আচ্ছা শোনো, তোমাকে একটা কথা বলি…") goes before clean-up
+    /// (Settings → Clean-up). On by default.
+    private var dropPadding = true
+
+    func setDropPadding(_ enabled: Bool) { dropPadding = enabled }
+
+    private func finish(_ script: String, mode: SpeechLanguage, layout: Bool = true,
+                        budget: Duration? = nil) async -> String {
         var text = script
+        if dropPadding, !text.isEmpty { text = PaddingFilter.apply(to: FillerFilter.apply(to: text)) }
         if let cleaner, !text.isEmpty {
-            text = await cleaner.clean(FillerFilter.apply(to: text), layout: layout)
+            text = await cleaner.clean(FillerFilter.apply(to: text), layout: layout, budget: budget)
         }
+        text = PunctuationTidy.apply(to: text)
         return mode == .banglish ? BanglaRomanizer.apply(to: text) : text
     }
 
@@ -1196,7 +1205,19 @@ actor SpeechEngine {
             Log.speech.info("Too short or silent — nothing to transcribe")
             return ""
         }
-        let heard = await whisperEngine(for: mode).transcribe(samples)
+        // These fine-tunes were trained on short clips: past ~30 s in one
+        // decode they lose the thread and loop ("ঠাক্র ঠাক্র ঠাক করার…"),
+        // dropping the rest. Longer audio goes in pieces cut at pauses.
+        let engine = whisperEngine(for: mode)
+        var parts: [String] = []
+        for piece in WhisperChunker.pieces(of: samples) {
+            if Task.isCancelled { return "" }
+            let slice = Array(samples[piece])
+            guard Self.audibleSeconds(slice) >= 0.3 else { continue }
+            let text = await engine.transcribe(slice)
+            if !text.isEmpty { parts.append(text) }
+        }
+        let heard = parts.joined(separator: " ")
         Log.speech.info("Whisper transcript collected (\(heard.isEmpty ? "empty" : "non-empty", privacy: .public))")
         return heard
     }
@@ -1679,6 +1700,39 @@ final class WhisperChunker: @unchecked Sendable {
         Log.speech.info("Whisper piece \(String(format: "%.1f", Double(cut) / rate), privacy: .public) s decoded while recording")
     }
 
+    /// Longest piece one decode gets; the models were trained on ≤ 30 s.
+    static let maxPiece = 25.0
+
+    /// Ranges covering `samples`, each at most `maxPiece` seconds, cut at the
+    /// latest pause after 8 s (or, with no pause, the quietest moment after
+    /// 15 s). Audio that fits in one piece stays one piece.
+    static func pieces(of samples: [Float], sampleRate: Double = WhisperEngine.sampleRate) -> [Range<Int>] {
+        let limit = Int(maxPiece * sampleRate)
+        var out: [Range<Int>] = []
+        var start = 0
+        while samples.count - start > limit {
+            let window = Array(samples[start..<start + limit])
+            let cut = lastPause(in: window, notBefore: Int(8 * sampleRate), sampleRate: sampleRate)
+                ?? quietest(in: window, from: Int(15 * sampleRate), sampleRate: sampleRate)
+            out.append(start..<start + cut)
+            start += cut
+        }
+        out.append(start..<samples.count)
+        return out
+    }
+
+    /// The middle of the quietest 20 ms slice at or after `from`.
+    static func quietest(in samples: [Float], from: Int, sampleRate: Double) -> Int {
+        let window = max(1, Int(sampleRate * 0.02))
+        var best = samples.count, bestRMS = Float.infinity
+        for start in stride(from: from, to: samples.count - window, by: window) {
+            let chunk = samples[start..<start + window]
+            let rms = (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+            if rms < bestRMS { bestRMS = rms; best = start + window / 2 }
+        }
+        return best
+    }
+
     /// The middle of the latest pause at or after `notBefore` (sample index),
     /// nil when there is none. A pause is `pause` seconds of 20 ms slices
     /// much quieter than the speech around them — relative, so a noisy room
@@ -1760,6 +1814,8 @@ extension SpeechEngine {
     /// Longest file accepted: a voice note, not a meeting. Whisper on a
     /// 10-minute file already takes a while on a base M1.
     static let maxFileSeconds: Double = 15 * 60
+    /// Nobody is waiting at a cursor for a voice note: clean-up may take its time.
+    static let fileCleanupBudget: Duration = .seconds(45)
 
     /// Runs a saved recording (a WhatsApp or Telegram voice note, a Voice
     /// Memo, any audio file macOS can read) through the same models,
@@ -1788,13 +1844,13 @@ extension SpeechEngine {
             buffer.floatChannelData.map { Array(UnsafeBufferPointer(start: $0[0], count: Int(buffer.frameLength))) }
         } ?? []
 
-        guard language.usesWhisper else { return await finish(try await appleTranscript(of: url).text, mode: language) }
+        guard language.usesWhisper else { return await finish(try await appleTranscript(of: url).text, mode: language, budget: Self.fileCleanupBudget) }
         let mode = language
         let whisperTask = Task { await self.transcribeWhisper(samples, mode: mode) }
         guard mode.usesEnglishCompanion, resolvedLocale != nil else {
-            return await finish(route(heard: await whisperTask.value, english: AppleTranscript(), mode: mode), mode: mode)
+            return await finish(route(heard: await whisperTask.value, english: AppleTranscript(), mode: mode), mode: mode, budget: Self.fileCleanupBudget)
         }
-        return await finish(await pick(english: try await appleTranscript(of: url), whisper: whisperTask, samples: samples, mode: mode), mode: mode)
+        return await finish(await pick(english: try await appleTranscript(of: url), whisper: whisperTask, samples: samples, mode: mode), mode: mode, budget: Self.fileCleanupBudget)
     }
 
     private func appleTranscript(of url: URL) async throws -> AppleTranscript {

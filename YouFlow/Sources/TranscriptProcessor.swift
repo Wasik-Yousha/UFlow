@@ -328,6 +328,33 @@ enum CorrectionEngine {
         let early = tone(4) + [Float](repeating: 0.0005, count: rate) + tone(8)
         assert(WhisperChunker.lastPause(in: early, notBefore: rate * 10) == nil, "cut before minChunk")
 
+        // Spoken padding: dropped when more follows, never the message itself.
+        for (input, expected) in [
+            ("কিন্তু ধরো তোমাকে একটা কথা বলতে চাচ্ছি সেটা হচ্ছে যে আচ্ছা শোনো যেটা বলতেছিলাম আমাদের কালকে একটা ইভেন্ট আছে",
+             "কিন্তু ধরো আমাদের কালকে একটা ইভেন্ট আছে"),
+            ("তোমাকে একটা কথা বলি সেটা হচ্ছে আচ্ছা শোনো কালকে আমাদের একটা event আছে",
+             "কালকে আমাদের একটা event আছে"),
+            ("আমি যেটা বলছিলাম সেটা ভুল ছিল", "আমি যেটা বলছিলাম সেটা ভুল ছিল"),
+            ("সেটা হচ্ছে না আজকে", "সেটা হচ্ছে না আজকে"),
+            ("আচ্ছা শোনো", "আচ্ছা শোনো"),
+            ("The thing is, we need more time.", "We need more time."),
+            ("Let me tell you something, the build is green.", "The build is green."),
+        ] {
+            let got = PaddingFilter.apply(to: input)
+            assert(got == expected, "padding: \(input) -> \(got)")
+        }
+        assert(PunctuationTidy.apply(to: "That's okay,,, plus the punctuation,. okay.") == "That's okay, plus the punctuation. okay.")
+        assert(PunctuationTidy.apply(to: "আমি যাব , তুমি আসো ।") == "আমি যাব, তুমি আসো।")
+
+        // Long audio: pieces of at most 25 s that cover everything, in order.
+        let long = tone(20) + [Float](repeating: 0.0005, count: rate / 2) + tone(20) + [Float](repeating: 0.0005, count: rate / 2) + tone(15)
+        let pieces = WhisperChunker.pieces(of: long)
+        assert(pieces.first?.lowerBound == 0 && pieces.last?.upperBound == long.count, "pieces don't cover the audio")
+        assert(zip(pieces, pieces.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound }, "pieces overlap or gap")
+        assert(pieces.allSatisfy { $0.count <= 25 * rate }, "piece over 25 s")
+        assert(pieces.count == 3, "expected cuts at the two pauses, got \(pieces.count)")
+        assert(WhisperChunker.pieces(of: tone(20)).count == 1, "short audio split")
+
         // Phantom phrases go only when Whisper doubted there was speech.
         assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.6) == "", "phantom kept")
         assert(WhisperOutputFilter.apply(to: "ধন্যবাদ।", prompt: "", noSpeech: 0.4) == "", "Bangla phantom kept")
@@ -754,6 +781,90 @@ enum FillerFilter {
         guard flag, let i = segment.firstIndex(where: \.isLetter) else { out += segment; return }
         out += String(segment[..<i]) + segment[i].uppercased() + String(segment[segment.index(after: i)...])
         flag = false
+    }
+}
+
+// MARK: - Spoken padding
+
+/// Phrases that announce speech instead of saying anything: "আচ্ছা শোনো,
+/// তোমাকে একটা কথা বলি, সেটা হচ্ছে যে, যেটা বলছিলাম — কালকে আমাদের একটা
+/// event আছে" is, written down, "কালকে আমাদের একটা event আছে". Removed only
+/// when more speech follows, so a phrase is never the whole message. Only
+/// deletes: every word that stays is exactly as spoken.
+///
+/// Phrases with an ordinary meaning are matched only in their padding form:
+/// "সেটা হচ্ছে যে" (not "সেটা হচ্ছে না", that's not happening), and
+/// "যেটা বলছিলাম" only right after other padding or at the start ("আমি যেটা
+/// বলছিলাম সেটা ভুল" keeps it).
+enum PaddingFilter {
+    /// Always padding when more follows.
+    static let phrases: [[String]] = [
+        "তোমাকে একটা কথা বলতে চাচ্ছি", "তোমাকে একটা কথা বলতে চাই", "তোমাকে একটা কথা বলার ছিল",
+        "তোমাকে একটা জিনিস বলতে চাচ্ছি", "তোমাকে একটা জিনিস বলার ছিল", "তোমাকে একটা কথা বলি",
+        "তোমাকে একটা জিনিস বলি", "তোমাকে এটার কথা বলতে চাচ্ছি", "একটা কথা বলি",
+        "আপনাকে একটা কথা বলি", "আপনাকে একটা কথা বলতে চাচ্ছি",
+        "সেটা হচ্ছে আচ্ছা শোনো", "সেটা হচ্ছে আচ্ছা শুনো", "সেটা হচ্ছে যে", "ব্যাপারটা হচ্ছে যে", "কথাটা হচ্ছে যে", "কথা হচ্ছে যে",
+        "আমার কথাটা খেয়াল করছ", "আমার কথাটা খেয়াল করছো", "আমার কথাটা খেয়াল করো", "আমার কথাটা খেয়াল করেছ",
+        "আমার কথাটা খেয়াল করেছো", "আমার কথাটা শোনো", "আমার কথাটা শুনো",
+        "আচ্ছা শোনো", "আচ্ছা শুনো", "আচ্ছা শোন", "আচ্ছা শুন",
+        "let me tell you something", "the thing is that", "the thing is", "what i'm trying to say is",
+        "you know what i mean", "as i was saying",
+    ].map { $0.split(separator: " ").map(String.init) }.sorted { $0.count > $1.count }
+
+    /// Padding only right after other padding, or at the very start.
+    static let resumes: [[String]] = [
+        "যেটা বলছিলাম", "যেটা বলতেছিলাম", "যেটা বলতেছি", "যা বলছিলাম", "যেটা বলতেছিলাম যে",
+    ].map { $0.split(separator: " ").map(String.init) }.sorted { $0.count > $1.count }
+
+    /// Speech that must follow a phrase for it to go.
+    static let minFollowing = 2
+
+    static func apply(to text: String) -> String {
+        var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count > minFollowing else { return text }
+        let key = { (w: String) in w.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.symbols)) }
+        var out: [String] = []
+        var i = 0
+        var lastWasPadding = true            // the start counts as "after padding"
+        while i < words.count {
+            func matches(_ phrase: [String]) -> Bool {
+                i + phrase.count + minFollowing <= words.count
+                    && zip(phrase, words[i..<i + phrase.count]).allSatisfy { $0 == key($1) }
+            }
+            if let phrase = phrases.first(where: matches)
+                ?? (lastWasPadding ? resumes.first(where: matches) : nil) {
+                // A sentence end on the phrase's last word belongs to the text before it.
+                if let end = words[i + phrase.count - 1].last, ".?!।".contains(end), let prev = out.indices.last {
+                    out[prev] = out[prev].trimmingCharacters(in: CharacterSet(charactersIn: ",;:")) + String(end)
+                }
+                i += phrase.count
+                lastWasPadding = true
+                continue
+            }
+            out.append(words[i])
+            lastWasPadding = false
+            i += 1
+        }
+        guard out.count != words.count else { return text }
+        words = out
+        // An English sentence start left lower-case by the cut gets its capital.
+        if let first = words.first, let c = first.first, c.isLowercase, c.isASCII,
+           text.first.map({ $0.isUppercase }) == true {
+            words[0] = first.prefix(1).uppercased() + first.dropFirst()
+        }
+        return words.joined(separator: " ")
+    }
+}
+
+/// Tidies punctuation the pipeline can leave behind: ",,," → ",", ",." → ".",
+/// " ," → ",". Never touches a word.
+enum PunctuationTidy {
+    static func apply(to text: String) -> String {
+        text
+            .replacingOccurrences(of: #"\s+([,;:.!?।])"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"[,;:]+([.!?।])"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #",{2,}"#, with: ",", options: .regularExpression)
+            .replacingOccurrences(of: #"([.!?।])[,;:]+"#, with: "$1", options: .regularExpression)
     }
 }
 
