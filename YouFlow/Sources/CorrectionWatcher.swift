@@ -125,8 +125,80 @@ final class CorrectionWatcher {
     }
 
     /// The system spelling dictionary, as `DictionaryEntry.risk` uses it.
-    private static func isOrdinaryWord(_ word: String) -> Bool {
+    static func isOrdinaryWord(_ word: String) -> Bool {
         guard word.count > 1, word.allSatisfy({ $0.isLetter || $0 == "'" }) else { return false }
         return NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0).location == NSNotFound
+    }
+}
+
+// MARK: - Cursor context
+
+/// The few characters before the insertion point of the focused text field,
+/// so a dictation dropped into the middle of a sentence fits it: no capital
+/// on its first word, and a space where one is missing. Read through
+/// Accessibility just before the paste, with a short timeout, and only these
+/// characters — never the rest of the field. Anything unreadable (an app with
+/// no text API, a password field) leaves the text exactly as it is.
+enum CursorContext {
+    private static let timeout: Float = 0.15
+
+    /// nil when unknown, "" at the very start of the field.
+    @MainActor
+    static func textBeforeCursor() -> String? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled() else { return nil }
+        let system = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(system, timeout)
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let element = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, timeout)
+        var subrole: CFTypeRef?
+        AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        if (subrole as? String) == kAXSecureTextFieldSubrole { return nil }
+
+        var rangeValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
+              let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() else { return nil }
+        var selection = CFRange()
+        guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &selection), selection.location >= 0 else { return nil }
+        if selection.location == 0 { return "" }
+
+        let start = max(0, selection.location - 3)
+        var wanted = CFRange(location: start, length: selection.location - start)
+        guard let parameter = AXValueCreate(.cfRange, &wanted) else { return nil }
+        var text: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                         parameter, &text) == .success else { return nil }
+        return text as? String
+    }
+
+    /// `before`: what `textBeforeCursor` read. Changes only the first
+    /// letter's case and a leading space — never a word.
+    static func fit(_ text: String, after before: String?,
+                    isOrdinary: (String) -> Bool = CorrectionWatcher.isOrdinaryWord) -> String {
+        guard let before, let last = before.last, let first = text.first else { return text }
+        let onNewLine = before.reversed().prefix(while: \.isWhitespace).contains("\n")
+        if onNewLine { return text }
+        var out = text
+
+        // Still inside a sentence: "and " + "Send it" → "and send it". Only an
+        // ordinary dictionary word loses its capital, so names, "I" and
+        // acronyms keep theirs.
+        if let solid = before.last(where: { !$0.isWhitespace }), !".!?।:…\"”»".contains(solid),
+           solid.isLetter || solid.isNumber || ",;-–—".contains(solid) {
+            let word = String(out.prefix(while: { $0.isLetter || $0 == "'" }))
+            let lower = word.lowercased()
+            if word.count > 1, word.first?.isUppercase == true, word.dropFirst() == lower.dropFirst(), isOrdinary(lower) {
+                out = lower + out.dropFirst(word.count)
+            }
+        }
+
+        // Words touching: "and" + "send" → "and send". Not after an opening
+        // bracket, quote or symbol that belongs to the next word.
+        if !last.isWhitespace, !"([{\"'“‘/@#_`<".contains(last), first.isLetter || first.isNumber {
+            out = " " + out
+        }
+        return out
     }
 }

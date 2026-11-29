@@ -38,9 +38,9 @@ trap cleanup EXIT
 
 [ "$(uname -s)" = "Darwin" ] || die "UFlow is a macOS app."
 
-# macOS 26 or later — the Speech framework this is built on does not exist before that.
+# macOS 14 or later (English uses SpeechAnalyzer on 26+, the older on-device recognizer before).
 major="$(sw_vers -productVersion | cut -d. -f1)"
-[ "$major" -ge 26 ] || die "UFlow needs macOS 26 or later (this is $(sw_vers -productVersion))."
+[ "$major" -ge 14 ] || die "UFlow needs macOS 14 or later (this is $(sw_vers -productVersion))."
 
 # ---------------------------------------------------------------- get the disk image
 if [ $# -ge 1 ]; then

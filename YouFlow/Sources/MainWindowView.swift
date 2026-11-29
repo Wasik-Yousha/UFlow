@@ -3,13 +3,20 @@ import SwiftUI
 /// The main window: hardware deck on top, tabs, then the working area.
 struct MainWindowView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case transcriptions, dictionary
+        case transcriptions, dictionary, voiceNotes
         var id: String { rawValue }
-        var title: String { self == .transcriptions ? "Transcriptions" : "Dictionary" }
+        var title: String {
+            switch self {
+            case .transcriptions: "Transcriptions"
+            case .dictionary: "Dictionary"
+            case .voiceNotes: "Voice Notes"
+            }
+        }
     }
 
     @EnvironmentObject private var app: AppState
     @State private var tab: Tab
+    @State private var dropTargeted = false
 
     /// Non-zero only when rendering a snapshot, so the meter has something to
     /// show in a still image.
@@ -41,6 +48,7 @@ struct MainWindowView: View {
                     switch tab {
                     case .transcriptions: TranscriptionsView()
                     case .dictionary: DictionaryView()
+                    case .voiceNotes: VoiceNotesView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -50,10 +58,73 @@ struct MainWindowView: View {
             .padding(.bottom, Tok.S.s16)
         }
         .frame(minWidth: Tok.L.windowMinWidth, minHeight: Tok.L.windowMinHeight)
+        // Drop a voice note anywhere on the window to transcribe it.
+        .overlay {
+            if dropTargeted {
+                DropOverlay()
+                    .transition(.opacity)
+            }
+        }
+        .animation(Tok.M.listRow, value: dropTargeted)
+        .onDrop(of: [.fileURL], isTargeted: $dropTargeted) { providers in
+            Self.loadURLs(from: providers) { urls in
+                tab = .voiceNotes
+                app.transcribeFiles(urls)
+            }
+            return true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .showVoiceNotes)) { _ in
+            tab = .voiceNotes
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             // Picks up edits made to dictionary.txt in a text editor.
             app.dictionary.reloadIfChanged()
         }
+    }
+}
+
+extension MainWindowView {
+    /// File URLs from a drop, delivered together on the main actor.
+    static func loadURLs(from providers: [NSItemProvider], then deliver: @escaping @MainActor ([URL]) -> Void) {
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+        for provider in providers where provider.canLoadObject(ofClass: URL.self) {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                if let url { lock.withLock { urls.append(url) } }
+                group.leave()
+            }
+        }
+        group.notify(queue: .main) {
+            let found = lock.withLock { urls }
+            MainActor.assumeIsolated { deliver(found) }
+        }
+    }
+}
+
+/// Shown while a file is dragged over the window.
+private struct DropOverlay: View {
+    var body: some View {
+        ZStack {
+            Tok.C.appBg.opacity(0.88)
+            VStack(spacing: Tok.S.s8) {
+                Image(systemName: "waveform.badge.plus")
+                    .font(.system(size: 34, weight: .medium))
+                    .foregroundStyle(Tok.Brand.vermilion)
+                Text("Drop to transcribe")
+                    .tokType(Tok.T.tab)
+                    .foregroundStyle(Tok.C.textPrimary)
+                Text("Voice notes from WhatsApp or Telegram, Voice Memos, .m4a, .mp3, .wav")
+                    .tokType(Tok.T.caption)
+                    .foregroundStyle(Tok.C.textSecondary)
+            }
+            .padding(Tok.S.s32)
+            .background(Tok.C.surface, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+            .emboss(Tok.R.panel)
+        }
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
     }
 }
 

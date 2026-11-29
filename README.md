@@ -13,13 +13,29 @@ Hold Fn,   talk,   let go to STOP. The text lands where your cursor was, instant
 
 **Fast.** The model runs on your Mac, not on somebody's GPU in Virginia. English is transcribed while you're still talking, so the text is already waiting when you stop. No upload, no queue, no spinner.
 
-**[Download UFlow 1.4.1](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 26+ · Apple Silicon (M1 and later) · your voice never leaves the machine
+**[Download UFlow 1.5](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
 
 Install in one line — paste into Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
+
+## New in 1.5: voice notes, voice shortcuts, and it knows where you're typing
+
+- **One mode for English and Bangla.** Pick *Automatic (English + Bangla)* and just talk: a sentence in English is typed by Apple's English model the moment you let go; anything with Bangla goes to the Bangla model and is typed in Bangla script. No switching.
+- **Clean-up that polishes like an editor.** Filler, padding and abandoned starts go, and only your corrections stay ("পাঁচটায় না না ছয়টায় আসবো" → "ছয়টায় আসবো।"). Every word it keeps is exactly the word you said, in your own dialect, and it can never drop না/not, a number or a name. Measured on 38 test cases: 0 wrong outputs on every model (Settings → Clean-up → *Polish like an editor*).
+- **Measure it on your own voice.** Optional: keep recordings of your dictations on your Mac, and "Correct text…" any that came out wrong; `tools/eval-recordings.py` scores every change against them.
+- **Transcribe voice notes, offline.** Drop a WhatsApp or Telegram voice note (.opus), a Voice Memo (.m4a), an .mp3 or a .wav on the window — or use the waveform button in Transcriptions, *Transcribe Voice Note…* in the menu bar, or Finder's *Open With → UFlow*. Bangla, Banglish or English, up to 15 minutes, through the same models and clean-up as dictation.
+- **Voice shortcuts.** Say "my email" and get your address; say "my signature" and get three lines. Dictionary → New entry → *Shortcut*, or `@my email => me@example.com` in dictionary.txt (`\n` for a new line).
+- **Formats for the app you're in.** No lists or closing period in code editors and terminals, no line breaks in terminals (so a paste can't run a command), no closing period on one-line chat messages. Dictate into the middle of a sentence and the first word isn't capitalised. Your words never change. Settings → Clean-up → *Format for the app I'm in*.
+- **A much better Bangla model.** Bangla mode now runs Indic-Transcribe-Flex (Bodhan AI / AI4Bharat) through CoreML. On a real 55-second Bangladeshi voice note, measured against Gemini's transcript, it gets 95% of characters right — the previous Whisper model got 82%, and lost the second half of long recordings entirely. Greetings, Dhaka colloquial forms and English words ("দ্যাটস ওকে", "প্রম্পট", "রিডান্ডেন্ট") come out right. One-time 1.1 GB download, macOS 15 and later; macOS 14 keeps the Whisper model. *Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat.*
+- **Long recordings are complete.** Audio is transcribed in pieces cut at pauses, so a long voice note no longer loses its second half.
+- **Spoken padding is left out.** "আচ্ছা শোনো, তোমাকে একটা কথা বলি, সেটা হচ্ছে যে…" before what you actually say is dropped (Settings → Clean-up). Only those phrases go; your words are never changed.
+- **Long Bangla dictations are faster.** After 10 seconds, Bangla is transcribed at each pause while you keep talking, so letting go only waits for the last few seconds (27 s of Bangla: 1.5 s → 0.7 s).
+- **Runs on macOS 14 and 15 too.** English there uses Apple's older on-device recognizer.
+- **Fewer phantom words.** A Bangla-mode "Thank you" or "ধন্যবাদ" out of silence is dropped when Whisper itself says nobody spoke.
+- **Update check.** Once a day UFlow asks GitHub for the latest version number (nothing else is sent) and says so in the menu bar. Off in Settings → Interface.
 
 ## New in 1.4.1: more hotkeys, and hold works with every one
 
@@ -173,13 +189,13 @@ If you're asking Claude Code, Codex, Antigravity, or a similar agent to install 
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
 
-That's the whole job — the script checks for macOS 26+, downloads the latest release, verifies its checksum, installs to `/Applications`, and launches it. An agent should not fetch the `.dmg` and drag it into `/Applications` by hand — that path leaves a quarantine flag that only a human clicking "Open Anyway" in System Settings can clear; the script sidesteps it entirely.
+That's the whole job — the script checks for macOS 14+, downloads the latest release, verifies its checksum, installs to `/Applications`, and launches it. An agent should not fetch the `.dmg` and drag it into `/Applications` by hand — that path leaves a quarantine flag that only a human clicking "Open Anyway" in System Settings can clear; the script sidesteps it entirely.
 
 Two things happen after that no agent can do on your behalf, because they're OS security prompts, not app UI: **you'll be asked to grant Microphone, Input Monitoring, and Accessibility** the first time UFlow runs. An agent can tell you these are coming and why (see the table below); only you can click Allow.
 
 Once granted, UFlow runs as a background menu-bar app with no Dock icon, and **hold `Fn` to talk** is the default hotkey — nothing else to set up.
 
-If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.4.1](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
+If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.5](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
 
 ⚠️ Not "Move to Trash" — Apple styles the destructive button green and makes it the visually obvious one.
 
@@ -207,7 +223,7 @@ cd ~/Downloads
 shasum -a 256 -c <(curl -fsSL https://github.com/Wasik-Yousha/UFlow/releases/latest/download/SHA256SUMS)
 ```
 
-`UFlow-1.4.1.dmg: OK` means the file you have is byte-for-byte the one that was built here.
+`UFlow-1.5.dmg: OK` means the file you have is byte-for-byte the one that was built here.
 It confirms the download arrived intact — it is not a signature, and it is not a substitute
 for notarization. If it ever says `FAILED`, don't install it.
 
@@ -274,7 +290,7 @@ YouFlow/Sources/
 
 ## What's not there yet
 
-**macOS 26 or newer only.** The whole transcription path is Apple's `SpeechAnalyzer`, which doesn't exist before that. Making it run on older systems means a second engine, not a config flag — that's [issue #1](https://github.com/Wasik-Yousha/UFlow/issues/1), and it's in progress.
+**English is best on macOS 26.** There it's Apple's `SpeechAnalyzer`, which types while you talk. On macOS 14 and 15 UFlow uses Apple's older on-device recognizer instead (it asks for Speech Recognition permission once): the words appear when you let go, with a little less punctuation, and in the Bangla modes Whisper writes the whole sentence. Your voice still never leaves the Mac.
 
 **Bangla is transcribed when you let go**, not while you talk — there's no streaming Bangla model that runs on a Mac yet. Mixed sentences packed with technical terms ("numpy linalg eigvals") are still the hardest case.
 

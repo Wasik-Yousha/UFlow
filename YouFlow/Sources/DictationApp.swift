@@ -87,6 +87,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        if let flag = CommandLine.arguments.firstIndex(of: "--chunk-sim"), flag + 2 < CommandLine.arguments.count {
+            let args = CommandLine.arguments
+            Task {
+                let engine = SpeechEngine()
+                if let mode = SpeechLanguage(rawValue: args[flag + 1]) { await engine.setLanguage(mode) }
+                do {
+                    try await engine.prepare()
+                    let r = try await engine.simulateChunking(file: URL(filePath: args[flag + 2]))
+                    print("CHUNKED\t\(r.chunkedWait)\t\(r.chunked)")
+                    print("ONESHOT\t\(r.oneShotWait)\t\(r.oneShot)")
+                } catch { print("ERROR \(error.localizedDescription)") }
+                fflush(stdout)
+                NSApp.terminate(nil)
+            }
+            return
+        }
         if let flag = CommandLine.arguments.firstIndex(of: "--transcribe") {
             FileTranscription.run(Array(CommandLine.arguments[(flag + 1)...]))
             return
@@ -189,6 +205,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Finder → Open With → UFlow, or a file dropped on the app icon.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        showMainWindows()
+        NotificationCenter.default.post(name: .showVoiceNotes, object: nil)
+        AppState.shared.transcribeFiles(urls)
+    }
+
     func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {
         true
     }
@@ -222,7 +245,7 @@ enum Snapshot {
     static var isActive: Bool { path != nil }
 
     static var tab: MainWindowView.Tab {
-        ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] == "dictionary" ? .dictionary : .transcriptions
+        MainWindowView.Tab(rawValue: ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] ?? "") ?? .transcriptions
     }
 
     /// A level for the meter, so a still frame is not a dead needle.
@@ -455,7 +478,8 @@ enum CleanupRun {
                 print("model \(model.rawValue) is not downloaded or failed to load")
                 await MainActor.run { NSApp.terminate(nil) }; return
             }
-            let cleaner = TextCleaner(llm: llm)
+            let polish = ProcessInfo.processInfo.environment["UFLOW_POLISH"] != "off"
+            let cleaner = TextCleaner(llm: llm, polish: polish)
             var rows: [[String: Any]] = []
             for path in args.dropFirst(2) {
                 guard let data = FileManager.default.contents(atPath: path),
@@ -465,7 +489,7 @@ enum CleanupRun {
                 for c in cases {
                     guard let said = c["said"] as? String else { continue }
                     let started = ContinuousClock.now
-                    let final = await cleaner.clean(said)
+                    let final = await cleaner.clean(polish ? PaddingFilter.apply(to: said) : said)
                     let d = ContinuousClock.now - started
                     var row = c
                     row["final"] = final

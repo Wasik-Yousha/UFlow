@@ -1,6 +1,8 @@
 import AppKit
 import Carbon.HIToolbox
+import AVFAudio
 import Combine
+import UniformTypeIdentifiers
 
 /// Explicit dictation lifecycle states. Transitions are driven exclusively by
 /// AppState; every error path funnels back to a stable state.
@@ -39,6 +41,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
     let suggestions = SuggestionStore()
     /// The on-device clean-up model for this Mac (Settings → Clean-up).
     let cleanup = CleanupController()
+    let updates = UpdateChecker()
 
     private let hotkeyManager = HotkeyManager()
     private let engine = SpeechEngine()
@@ -88,6 +91,12 @@ final class AppState: ObservableObject, StatusInfoProvider {
     }
 
     private var sessionTask: Task<Void, Never>?
+    /// Voice-note transcription in progress; dictation waits until it ends.
+    private var fileTask: Task<Void, Never>?
+    /// What the Transcriptions tab shows while files are transcribed.
+    @Published private(set) var fileJob: FileJob?
+    /// The last file that couldn't be transcribed, and why.
+    @Published var fileError: String?
     private var releaseWaiter: CheckedContinuation<Void, Never>?
     private var releasePending = false
     private var isShortPress = false
@@ -140,6 +149,30 @@ final class AppState: ObservableObject, StatusInfoProvider {
             }
             .store(in: &cancellables)
 
+        settings.$keepRecordings
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                Task { await self.engine.setKeepRecordings(enabled) }
+            }
+            .store(in: &cancellables)
+
+        settings.$dropPadding
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                Task { await self.engine.setDropPadding(enabled) }
+            }
+            .store(in: &cancellables)
+
+        settings.$chunkWhileTalking
+            .removeDuplicates()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                Task { await self.engine.setChunkWhileTalking(enabled) }
+            }
+            .store(in: &cancellables)
+
         settings.$backend
             .dropFirst()
             .sink { [weak self] preference in
@@ -160,10 +193,10 @@ final class AppState: ObservableObject, StatusInfoProvider {
         cleanup.objectWillChange
             .sink { [weak self] in self?.objectWillChange.send() }
             .store(in: &cancellables)
-        settings.$cleanupEnabled.combineLatest(cleanup.$active)
-            .sink { [weak self] enabled, active in
+        settings.$cleanupEnabled.combineLatest(cleanup.$active, settings.$polishCleanup)
+            .sink { [weak self] enabled, active, polish in
                 guard let self else { return }
-                let cleaner = enabled ? active.map { TextCleaner(llm: $0) } : nil
+                let cleaner = enabled ? active.map { TextCleaner(llm: $0, polish: polish) } : nil
                 if cleaner == nil { active?.unload() }
                 Task { await self.engine.setCleaner(cleaner) }
             }
@@ -179,6 +212,11 @@ final class AppState: ObservableObject, StatusInfoProvider {
             .sink { [weak self] enabled in
                 if !enabled { self?.correctionWatcher.cancel() }
             }
+            .store(in: &cancellables)
+
+        settings.$checkForUpdates
+            .removeDuplicates()
+            .sink { [weak self] enabled in self?.updates.setEnabled(enabled) }
             .store(in: &cancellables)
     }
 
@@ -434,6 +472,13 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
     /// Shared entry point for both the hotkey and the window's RECORD key.
     private func begin(from origin: Origin) {
+        // A voice note is being transcribed: the models are busy.
+        guard fileTask == nil else {
+            Log.hotkey.info("Trigger DOWN ignored: transcribing a file")
+            SoundKit.play(.error)
+            disarmMicrophone()
+            return
+        }
         // Secure Event Input: fail completely silent. No recording, no HUD,
         // no keystroke synthesis around password fields.
         if origin == .hotkey, IsSecureEventInputEnabled() {
@@ -626,7 +671,11 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
             state = .transcribing
             if origin == .hotkey { hud.showTranscribing() }
-            let rawText = await engine.stopRecordingAndCollect()
+            // Shaped for the app the text goes into; the window's own
+            // recordings (no origin app) are kept as cleaned.
+            let style = settings.formatForApp ? AppStyle.forApp(bundleID: originApp?.bundleIdentifier) : .standard
+            if style != .standard { Log.app.info("Formatting for app: \(style.rawValue, privacy: .public)") }
+            let rawText = await engine.stopRecordingAndCollect(layout: style.allowsLayout)
             hud.hide()
 
             // Fillers ("um", "uh", "ah") go first, so the dictionary sees the
@@ -638,9 +687,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
             // stray one — from the engine or a dictionary replacement — can
             // never do something clever to whatever the transcript lands in,
             // a terminal emulator most notably.
-            let finalText = String(correctedText.unicodeScalars.filter {
+            let finalText = style.apply(to: String(correctedText.unicodeScalars.filter {
                 $0 == "\n" || $0 == "\t" || !CharacterSet.controlCharacters.contains($0)
-            })
+            }))
 
             guard !finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 // Empty dictation: touch nothing, return to ready.
@@ -649,13 +698,18 @@ final class AppState: ObservableObject, StatusInfoProvider {
                 return
             }
 
+            let recordID = UUID()
+            let audio = settings.keepRecordings ? await engine.takeLastRecording() : nil
             transcripts.add(
                 TranscriptRecord(
+                    id: recordID,
                     date: startedAt,
                     engine: engineName,
                     duration: Date().timeIntervalSince(startedAt),
                     text: finalText,
-                    corrections: corrections
+                    corrections: corrections,
+                    audioFile: audio.flatMap { Recordings.save($0, id: recordID) },
+                    mode: settings.language.rawValue
                 )
             )
             if !corrections.isEmpty {
@@ -664,8 +718,16 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
             if origin == .hotkey, let origin = originApp {
                 state = .injecting
-                let outcome = await injector.inject(text: finalText, origin: origin)
-                watchForCorrections(after: outcome, of: finalText)
+                // Fit the text to where the cursor is (mid-sentence: no capital,
+                // a space if needed) — only when that app is still in front,
+                // and never in a terminal, whose buffer is not a sentence.
+                var typed = finalText
+                if settings.formatForApp, style != .terminal,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == origin.processIdentifier {
+                    typed = CursorContext.fit(finalText, after: CursorContext.textBeforeCursor())
+                }
+                let outcome = await injector.inject(text: typed, origin: origin)
+                watchForCorrections(after: outcome, of: typed)
             }
             state = .ready
             SoundKit.play(.keyUp)
@@ -696,7 +758,7 @@ extension AppState {
     func pasteLastDictation() {
         permissionManager.refresh()
         guard pasteLastTask == nil, sessionTask == nil,
-              let text = transcripts.records.first?.text,
+              let text = transcripts.dictations.first?.displayText,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !IsSecureEventInputEnabled(),
               permissionManager.state.postEventGranted else {
@@ -754,6 +816,13 @@ extension AppState {
 // MARK: - StatusInfoProvider
 
 extension AppState {
+    var availableUpdate: UpdateChecker.Release? { updates.available }
+
+    func transcribeFileRequested() {
+        NotificationCenter.default.post(name: .showVoiceNotes, object: nil)
+        chooseAudioFiles()
+    }
+
     var statusTitle: String {
         switch state {
         case .initializing: return "Starting…"
@@ -784,7 +853,7 @@ extension AppState {
         permissionManager.openRelevantSettingsPane()
     }
 
-    var canPasteLastDictation: Bool { !transcripts.records.isEmpty }
+    var canPasteLastDictation: Bool { !transcripts.dictations.isEmpty }
 
     func pasteLastDictationRequested() {
         pasteLastDictation()
@@ -817,11 +886,16 @@ extension AppState {
                                  duration: duration, text: text, corrections: corrections)
             )
         }
+        transcripts.add(TranscriptRecord(
+            date: now.addingTimeInterval(-300), engine: "Voice note · Banglish", duration: 42.6,
+            text: "ami kalke office e jabo, tarpor report ta pathiye dibo. client er shathe kotha hoyeche, porer shoptahe meeting hobe.",
+            fileName: "WhatsApp Audio 2026-11-28 at 21.14.opus"))
         for entry in [
             DictionaryEntry(kind: .term, match: "Wispr Flow"),
             DictionaryEntry(kind: .term, match: "Parakeet"),
             DictionaryEntry(kind: .term, match: "Murmur"),
             DictionaryEntry(kind: .fix, match: "Vercell", replacement: "Vercel"),
+            DictionaryEntry(kind: .shortcut, match: "my address", replacement: "House 12, Road 5\nDhanmondi, Dhaka 1209"),
         ] where !dictionary.entries.contains(where: { $0.match == entry.match }) {
             dictionary.add(entry)
         }
@@ -845,6 +919,160 @@ private final class ProgressText: @unchecked Sendable {
             guard text != last else { return nil }
             last = text
             return text
+        }
+    }
+}
+
+// MARK: - Update check
+
+/// Asks GitHub once a day whether a newer UFlow release exists, so nobody is
+/// left on an old build. One anonymous request for the public "latest
+/// release" record: no account, no identifier, nothing about the user or
+/// their dictations. Switch it off in Settings → Interface.
+@MainActor
+final class UpdateChecker: ObservableObject {
+    struct Release: Equatable {
+        let version: String
+        let page: URL
+    }
+
+    @Published private(set) var available: Release?
+    private var timer: Timer?
+    private static let endpoint = URL(string: "https://api.github.com/repos/Wasik-Yousha/UFlow/releases/latest")!
+    private static let interval: TimeInterval = 24 * 60 * 60
+
+    func setEnabled(_ enabled: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard enabled else { available = nil; return }
+        check()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.check() }
+        }
+    }
+
+    func check() {
+        Task {
+            var request = URLRequest(url: Self.endpoint, timeoutInterval: 15)
+            request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+            request.setValue("UFlow", forHTTPHeaderField: "User-Agent")
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let tag = json["tag_name"] as? String,
+                  let page = (json["html_url"] as? String).flatMap(URL.init(string:)) else { return }
+            let latest = String(tag.drop(while: { $0 == "v" || $0 == "V" }))
+            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            available = Self.isNewer(latest, than: current) ? Release(version: latest, page: page) : nil
+            if let available { Log.app.info("Update available: \(available.version, privacy: .public)") }
+        }
+    }
+
+    /// Numeric, part by part ("1.4.2" > "1.4.1", "1.5" > "1.4.9"). A tag that
+    /// isn't a version (the models release) is never newer.
+    nonisolated static func isNewer(_ candidate: String, than current: String) -> Bool {
+        func parts(_ v: String) -> [Int]? {
+            let p = v.split(separator: ".").map { Int($0) }
+            return p.isEmpty || p.contains(nil) ? nil : p.compactMap { $0 }
+        }
+        guard let a = parts(candidate), let b = parts(current) else { return false }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0, y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
+
+// MARK: - Voice notes (audio files)
+
+extension Notification.Name {
+    /// Brings the window forward on the Voice Notes tab.
+    static let showVoiceNotes = Notification.Name("UFlow.showVoiceNotes")
+}
+
+struct FileJob: Equatable {
+    let name: String
+    let index: Int
+    let total: Int
+}
+
+extension AppState {
+    /// Audio types offered in the file picker and accepted on drop. Ogg/Opus
+    /// is what WhatsApp and Telegram save voice notes as.
+    static let audioExtensions: Set<String> = [
+        "opus", "ogg", "oga", "m4a", "mp3", "wav", "aac", "caf", "aif", "aiff", "flac", "mp4", "3gp", "amr",
+    ]
+
+    var isTranscribingFile: Bool { fileTask != nil }
+
+    /// File → Transcribe Audio File…, the Transcriptions tab button, the menu bar.
+    func chooseAudioFiles() {
+        NSApp.activate()
+        let panel = NSOpenPanel()
+        panel.title = "Transcribe a voice note"
+        panel.prompt = "Transcribe"
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = Self.audioExtensions.compactMap { UTType(filenameExtension: $0) } + [.audio]
+        guard panel.runModal() == .OK else { return }
+        transcribeFiles(panel.urls)
+    }
+
+    /// Transcribes each file in the current language mode and adds it to the
+    /// history. Dropped files, Finder's Open With, and the file picker all
+    /// land here.
+    func transcribeFiles(_ urls: [URL]) {
+        let files = urls.filter { Self.audioExtensions.contains($0.pathExtension.lowercased()) }
+        guard !files.isEmpty else {
+            if !urls.isEmpty { fileError = "UFlow transcribes audio files: voice notes, Voice Memos, .opus, .m4a, .mp3, .wav." }
+            return
+        }
+        guard fileTask == nil, sessionTask == nil else {
+            SoundKit.play(.error)
+            fileError = "Finish the current dictation first."
+            return
+        }
+        fileError = nil
+        if settings.cleanupEnabled { cleanup.warmUp() }
+        fileTask = Task { [weak self] in
+            guard let self else { return }
+            // Opened from Finder at launch: the models may still be loading.
+            for _ in 0..<120 where !self.enginePrepared {
+                self.fileJob = FileJob(name: files[0].lastPathComponent, index: 1, total: files.count)
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            for (index, url) in files.enumerated() {
+                self.fileJob = FileJob(name: url.lastPathComponent, index: index + 1, total: files.count)
+                let started = Date()
+                let access = url.startAccessingSecurityScopedResource()
+                defer { if access { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let raw = try await self.engine.transcribe(file: url)
+                    let (text, corrections) = CorrectionEngine.apply(self.dictionary.ruleset, to: FillerFilter.apply(to: raw))
+                    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        self.fileError = "No speech found in \u{201C}\(url.lastPathComponent)\u{201D}."
+                        continue
+                    }
+                    let seconds = (try? AVAudioFile(forReading: url)).map { Double($0.length) / $0.processingFormat.sampleRate }
+                    self.transcripts.add(TranscriptRecord(
+                        date: started,
+                        engine: "Voice note · \(self.settings.language.shortLabel)",
+                        duration: seconds ?? Date().timeIntervalSince(started),
+                        text: text,
+                        corrections: corrections,
+                        fileName: url.lastPathComponent
+                    ))
+                    SoundKit.play(.keyUp)
+                    Log.app.info("Voice note transcribed (\(index + 1, privacy: .public)/\(files.count, privacy: .public))")
+                } catch {
+                    self.fileError = error.localizedDescription
+                    SoundKit.play(.error)
+                    Log.app.error("Voice note failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            self.fileJob = nil
+            self.fileTask = nil
         }
     }
 }

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Past transcriptions: searchable, copyable, and honest about what the
 /// dictionary changed.
@@ -22,13 +23,14 @@ struct TranscriptionsView: View {
     @State private var filter: Filter = .newest
 
     private var results: [TranscriptRecord] {
-        var records = app.transcripts.records
+        var records = app.transcripts.dictations
 
         let trimmed = query.trimmingCharacters(in: .whitespaces)
         if !trimmed.isEmpty {
             records = records.filter {
                 $0.text.localizedCaseInsensitiveContains(trimmed)
                     || $0.engine.localizedCaseInsensitiveContains(trimmed)
+                    || ($0.fileName?.localizedCaseInsensitiveContains(trimmed) ?? false)
             }
         }
 
@@ -41,8 +43,8 @@ struct TranscriptionsView: View {
     }
 
     private var emptyDetail: String {
-        if app.transcripts.records.isEmpty {
-            return "Press RECORD, or use \(app.hotkeyDescription) from any app."
+        if app.transcripts.dictations.isEmpty {
+            return "Press RECORD, or use \(app.hotkeyDescription) from any app. Voice notes have their own tab."
         }
         if filter == .corrected {
             return "No transcription here has been changed by the dictionary yet."
@@ -60,7 +62,7 @@ struct TranscriptionsView: View {
             if results.isEmpty {
                 EmptyState(
                     icon: "waveform",
-                    title: app.transcripts.records.isEmpty ? "No recordings yet" : "Nothing matches",
+                    title: app.transcripts.dictations.isEmpty ? "No recordings yet" : "Nothing matches",
                     detail: emptyDetail
                 )
             } else {
@@ -79,10 +81,10 @@ struct TranscriptionsView: View {
             Spacer(minLength: 0)
 
             Footer(
-                count: app.transcripts.records.count,
+                count: app.transcripts.dictations.count,
                 noun: ("recording", "recordings"),
-                action: app.transcripts.records.isEmpty ? nil : ("Delete all", .delete, {
-                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll() }
+                action: app.transcripts.dictations.isEmpty ? nil : ("Delete all", .delete, {
+                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll { $0.fileName == nil } }
                 })
             )
         }
@@ -105,7 +107,7 @@ private struct TranscriptRow: View {
             ZStack {
                 Circle().fill(accent.opacity(0.16))
                 Circle().strokeBorder(accent.opacity(0.45), lineWidth: Tok.W.hairline)
-                Image(systemName: "mic.fill")
+                Image(systemName: record.fileName == nil ? "mic.fill" : "waveform")
                     .font(.system(size: 13))
                     .foregroundStyle(accent)
             }
@@ -120,6 +122,13 @@ private struct TranscriptRow: View {
                         .tokType(Tok.T.caption)
                         .foregroundStyle(Tok.C.textSecondary)
                         .monospacedDigit()
+                    if let name = record.fileName {
+                        Text(name)
+                            .tokType(Tok.T.caption)
+                            .foregroundStyle(Tok.C.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
 
                     Spacer(minLength: Tok.S.s12)
 
@@ -147,8 +156,8 @@ private struct TranscriptRow: View {
                         .opacity(hovering ? 1 : 0.35)
                 }
 
-                if !record.text.isEmpty {
-                    Text(record.text)
+                if !record.displayText.isEmpty {
+                    Text(record.displayText)
                         .tokType(Tok.T.body)
                         .foregroundStyle(Tok.C.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -176,7 +185,7 @@ private struct TranscriptRow: View {
 
     private func copy() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(record.text, forType: .string)
+        NSPasteboard.general.setString(record.displayText, forType: .string)
         justCopied = true
         Task {
             try? await Task.sleep(for: .seconds(1.4))
@@ -228,14 +237,16 @@ private struct CorrectionStrip: View {
 private struct RowMenu: View {
     @EnvironmentObject private var app: AppState
     let record: TranscriptRecord
+    @State private var correcting = false
 
     var body: some View {
         Menu {
             Button("Copy text") {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(record.text, forType: .string)
+                NSPasteboard.general.setString(record.displayText, forType: .string)
                 SoundKit.play(.copy)
             }
+            Button(record.correctedText == nil ? "Correct text\u{2026}" : "Edit correction\u{2026}") { correcting = true }
             Divider()
             Button("Delete", role: .destructive) {
                 SoundKit.play(.delete)
@@ -252,6 +263,56 @@ private struct RowMenu: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .frame(width: 20)
+        .sheet(isPresented: $correcting) {
+            CorrectionSheet(record: record) { app.transcripts.setCorrection($0, for: record.id) }
+        }
+    }
+}
+
+/// "Correct text…": what the dictation should have said. Kept with the
+/// entry (and its recording, when recordings are kept) as the right answer
+/// for measuring UFlow on your own speech.
+private struct CorrectionSheet: View {
+    let record: TranscriptRecord
+    let save: (String?) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+
+    init(record: TranscriptRecord, save: @escaping (String?) -> Void) {
+        self.record = record
+        self.save = save
+        _text = State(initialValue: record.displayText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s12) {
+            Text("Correct text")
+                .tokType(Tok.T.tab)
+                .foregroundStyle(Tok.C.textPrimary)
+            Text(record.audioFile == nil
+                 ? "Write what you actually said. It replaces the text shown and copied here."
+                 : "Write exactly what you said. Together with this dictation's recording it becomes a test case, so every UFlow change is measured on your own speech. Stays on your Mac.")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            TextEditor(text: $text)
+                .font(.system(size: 14))
+                .scrollContentBackground(.hidden)
+                .padding(Tok.S.s8)
+                .frame(minHeight: 120)
+                .background(Tok.C.field, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+            HStack {
+                if record.correctedText != nil {
+                    Button("Remove correction") { save(nil); dismiss() }
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Save") { save(text); SoundKit.play(.add); dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(Tok.S.s20)
+        .frame(width: 480)
+        .background(Tok.C.appBg)
     }
 }
 
@@ -342,5 +403,179 @@ private struct FilterButton: View {
         .onHover { hovering = $0 }
         .onChange(of: selection) { _, _ in SoundKit.play(.tabSwitch) }
         .help("Sort and filter")
+    }
+}
+
+// MARK: - Voice notes
+
+/// "Transcribing “voice-note.opus” · 1 of 2" while a file runs.
+private struct FileJobStrip: View {
+    let job: FileJob
+
+    var body: some View {
+        HStack(spacing: Tok.S.s8) {
+            ProgressView().controlSize(.small)
+            Text("Transcribing \u{201C}\(job.name)\u{201D}")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: Tok.S.s8)
+            if job.total > 1 {
+                Text("\(job.index) of \(job.total)")
+                    .tokType(Tok.T.caption)
+                    .foregroundStyle(Tok.C.textSecondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, Tok.S.s12)
+        .padding(.vertical, Tok.S.s8)
+        .background(Tok.C.surface, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
+    }
+}
+
+private struct FileErrorStrip: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Tok.S.s8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Tok.C.warning)
+            Text(message)
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: Tok.S.s8)
+            Button(action: dismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Tok.C.textTertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(Tok.S.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tok.C.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: Tok.R.chip, style: .continuous))
+    }
+}
+
+/// Voice notes: drop a recording, get its text. Kept apart from dictations,
+/// so the Transcriptions list and ⌃⌥V stay about what you said live.
+struct VoiceNotesView: View {
+    @EnvironmentObject private var app: AppState
+    @State private var query = ""
+
+    private var results: [TranscriptRecord] {
+        let notes = app.transcripts.voiceNotes
+        let trimmed = query.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return notes }
+        return notes.filter {
+            $0.text.localizedCaseInsensitiveContains(trimmed)
+                || ($0.fileName?.localizedCaseInsensitiveContains(trimmed) ?? false)
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: Tok.S.s12) {
+            VoiceNoteDropZone()
+
+            if let job = app.fileJob {
+                FileJobStrip(job: job)
+                    .transition(.opacity)
+            } else if let error = app.fileError {
+                FileErrorStrip(message: error) { app.fileError = nil }
+                    .transition(.opacity)
+            }
+
+            if !app.transcripts.voiceNotes.isEmpty {
+                SearchField(placeholder: "Search voice notes", text: $query)
+                if results.isEmpty {
+                    EmptyState(icon: "waveform", title: "Nothing matches",
+                               detail: "No voice note contains \u{201C}\(query)\u{201D}.")
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: Tok.S.s8) {
+                            ForEach(results, id: \.id) { record in
+                                TranscriptRow(record: record, accent: Tok.Brand.vermilion)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .padding(.bottom, Tok.S.s8)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+
+            Spacer(minLength: 0)
+
+            Footer(
+                count: app.transcripts.voiceNotes.count,
+                noun: ("voice note", "voice notes"),
+                action: app.transcripts.voiceNotes.isEmpty ? nil : ("Delete all", .delete, {
+                    withAnimation(Tok.M.listRow) { app.transcripts.deleteAll { $0.fileName != nil } }
+                })
+            )
+        }
+        .animation(Tok.M.listRow, value: results.count)
+        .animation(Tok.M.listRow, value: app.fileJob)
+    }
+}
+
+/// The drop target, with the two things a drop needs: another way in
+/// (Choose files…) and the language to hear it in.
+private struct VoiceNoteDropZone: View {
+    @EnvironmentObject private var app: AppState
+    @State private var targeted = false
+
+    var body: some View {
+        VStack(spacing: Tok.S.s8) {
+            Image(systemName: "waveform.badge.plus")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(targeted ? Tok.Brand.vermilion : Tok.C.textSecondary)
+            Text(targeted ? "Release to transcribe" : "Drop voice notes here")
+                .tokType(Tok.T.tab)
+                .foregroundStyle(Tok.C.textPrimary)
+            Text("WhatsApp and Telegram (.opus), Voice Memos (.m4a), .mp3, .wav · up to 15 minutes · never uploaded")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: Tok.S.s12) {
+                TokTextButton(title: "Choose files\u{2026}", sound: .tabSwitch, bordered: true) {
+                    app.chooseAudioFiles()
+                }
+                .disabled(app.isTranscribingFile)
+                Picker("Transcribe as", selection: Binding(
+                    get: { app.dictationLanguage },
+                    set: { app.dictationLanguage = $0 }
+                )) {
+                    ForEach(SpeechLanguage.allCases, id: \.self) { language in
+                        Text(language.label).tag(language)
+                    }
+                }
+                .pickerStyle(.menu)
+                .fixedSize()
+                .help("The language mode voice notes are heard in — the same one dictation uses")
+            }
+            .padding(.top, Tok.S.s4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Tok.S.s20)
+        .padding(.horizontal, Tok.S.s16)
+        .background(targeted ? Tok.C.surfaceRaised : Tok.C.surface,
+                    in: RoundedRectangle(cornerRadius: Tok.R.card, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: Tok.R.card, style: .continuous)
+                .strokeBorder(targeted ? Tok.Brand.vermilion : Tok.C.textTertiary.opacity(0.5),
+                              style: StrokeStyle(lineWidth: targeted ? 2 : 1.2, dash: [6, 5]))
+        }
+        .onDrop(of: [.fileURL], isTargeted: $targeted) { providers in
+            MainWindowView.loadURLs(from: providers) { app.transcribeFiles($0) }
+            return true
+        }
+        .animation(Tok.M.hover, value: targeted)
     }
 }

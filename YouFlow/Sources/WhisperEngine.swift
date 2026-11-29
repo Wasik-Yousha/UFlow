@@ -1,4 +1,5 @@
 import AppKit
+import CoreML
 import CryptoKit
 import Foundation
 import whisper
@@ -35,7 +36,10 @@ import whisper
 /// Memory: the model (~600 MB resident) is freed after `idleUnloadDelay`, or
 /// at once when the user switches modes, and reloaded on the next key-down
 /// while the user is still speaking.
-final class WhisperEngine: @unchecked Sendable {
+final class WhisperEngine: BanglaRecognizer, @unchecked Sendable {
+    /// The fine-tunes were trained on short clips; longer audio goes in pieces.
+    let maxPieceSeconds = WhisperChunker.maxPiece
+
     static let sampleRate: Double = 16_000
 
     struct Model: Sendable {
@@ -70,7 +74,7 @@ final class WhisperEngine: @unchecked Sendable {
 
     /// ponytail: fixed at the Handy/OpenWhispr default; make it a setting if
     /// someone wants the model pinned in memory.
-    private static let idleUnloadDelay: TimeInterval = 5 * 60
+    private static let idleUnloadDelay: TimeInterval = MemoryTier.isSmall ? 90 : 5 * 60
 
     private let model: Model
     private var modelFile: URL {
@@ -290,7 +294,9 @@ final class WhisperEngine: @unchecked Sendable {
         // join the bytes first and decode once; a stray invalid byte becomes
         // U+FFFD, which the filter drops.
         var bytes: [UInt8] = []
+        var noSpeech: Float = 0
         for segment in 0..<whisper_full_n_segments(context) {
+            noSpeech = max(noSpeech, whisper_full_get_segment_no_speech_prob(context, segment))
             let text = whisper_full_get_segment_text(context, segment)!
             bytes += UnsafeBufferPointer(start: UnsafeRawPointer(text).assumingMemoryBound(to: UInt8.self),
                                          count: strlen(text))
@@ -308,7 +314,7 @@ final class WhisperEngine: @unchecked Sendable {
                 Log.speech.notice("Whisper is slow on this Mac — switching to greedy decoding")
             }
         }
-        return WhisperOutputFilter.apply(to: raw, prompt: "")
+        return WhisperOutputFilter.apply(to: raw, prompt: "", noSpeech: noSpeech)
     }
 
     // MARK: - Download
@@ -329,7 +335,7 @@ final class WhisperEngine: @unchecked Sendable {
         Log.speech.info("Whisper model installed")
     }
 
-    private static func sha256(of url: URL) throws -> String {
+    static func sha256(of url: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         var hasher = SHA256()
@@ -397,4 +403,334 @@ final class AbortFlag: @unchecked Sendable {
 
     var isSet: Bool { lock.withLock { value } }
     func set() { lock.withLock { value = true } }
+}
+
+
+// MARK: - Common interface
+
+/// One on-device Bangla recognizer. `SpeechEngine` holds whichever suits the
+/// mode and the Mac: Whisper (any macOS) or Indic-Transcribe-Flex (macOS 15+).
+protocol BanglaRecognizer: AnyObject, Sendable {
+    /// Downloaded, verified and loaded once; may be idle-unloaded right now.
+    var isReady: Bool { get }
+    /// Longest stretch of audio one decode takes; longer audio is cut at pauses.
+    var maxPieceSeconds: Double { get }
+    func prepare(progress: (@Sendable (Double) -> Void)?) async throws
+    /// Loads while the user is still speaking; cheap no-op when loaded.
+    func preload()
+    func unload()
+    /// 16 kHz mono in, raw text in Bangla script out ("" for nothing heard).
+    /// Cancelling the calling task stops the decode.
+    func transcribe(_ samples: [Float]) async -> String
+}
+
+// MARK: - Indic-Transcribe-Flex
+
+/// Bangla speech recognition with Indic-Transcribe-Flex (Bodhan AI / AI4Bharat,
+/// a 1.2B Canary fine-tune) through CoreML: a mel front-end, a FastConformer
+/// encoder (on the Neural Engine) and a Transformer decoder with a CoreML
+/// State KV cache (GPU), int8 weights, ~1 GB resident.
+///
+/// Chosen by measurement on a real 55 s Bangladeshi voice note against
+/// Gemini's transcript: character error 5.2%, against 17.8% for the
+/// Bengali.AI Whisper it replaces and 9.9% for Hishab's Titu (which also
+/// turned the first 5–10 s of short clips into junk). 0.5 s for a 3 s clip,
+/// ~3.3 s per 30 s piece on M4 Pro.
+///
+/// Every piece is exactly 30 s (padded with silence; the true length goes in
+/// `sample_lens`), as the model was trained. Needs macOS 15 (CoreML State).
+///
+/// Licence: Indic Open Model License v1.0 — free on-device use with the
+/// attribution "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat."
+/// (shown in Settings); the licence text is downloaded alongside the model.
+@available(macOS 15, *)
+final class FlexEngine: BanglaRecognizer, @unchecked Sendable {
+    static let attribution = "Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat."
+    /// Pinned to one commit, so the files and their checksums never move.
+    static let base = "https://huggingface.co/sookie90/indic-transcribe-flex-coreml/resolve/c7bf7a566a555083466399b0c9072db2202486a1/int8/"
+
+    struct File {
+        let path: String
+        let bytes: Int64
+        let sha256: String?
+    }
+
+    static let files: [File] = [
+        File(path: "indic_flex_preprocessor.mlpackage/Manifest.json", bytes: 617, sha256: nil),
+        File(path: "indic_flex_preprocessor.mlpackage/Data/com.apple.CoreML/model.mlmodel", bytes: 13_672,
+             sha256: "bdb71d635bbf9e348294fe4f2c135f7057e6623f732526ffb75b6ac7c241d19e"),
+        File(path: "indic_flex_preprocessor.mlpackage/Data/com.apple.CoreML/weights/weight.bin", bytes: 2_733_184,
+             sha256: "286782d4067ee1f548db154356e797c39c75fcba0fac571d3858f7493b4e156a"),
+        File(path: "indic_flex_encoder.mlpackage/Manifest.json", bytes: 617, sha256: nil),
+        File(path: "indic_flex_encoder.mlpackage/Data/com.apple.CoreML/model.mlmodel", bytes: 872_548,
+             sha256: "1e7eac793c4b06f9262c8cf4554a195bf38085ffcd957c87e961eaf48aae398d"),
+        File(path: "indic_flex_encoder.mlpackage/Data/com.apple.CoreML/weights/weight.bin", bytes: 804_291_072,
+             sha256: "7b245b15dc784fcfae7c2653963ce29e04d00e82121a3ee2e6755d2ab4e8184b"),
+        File(path: "indic_flex_decoder_stateful.mlpackage/Manifest.json", bytes: 617, sha256: nil),
+        File(path: "indic_flex_decoder_stateful.mlpackage/Data/com.apple.CoreML/model.mlmodel", bytes: 589_695,
+             sha256: "4cf5dfd9b83e6569f2c116fd4b01721a0b2ba2cd06976e69a37d12ed622faef5"),
+        File(path: "indic_flex_decoder_stateful.mlpackage/Data/com.apple.CoreML/weights/weight.bin", bytes: 412_693_088,
+             sha256: "62e6555828e5f985c97ef70dcd7380c16d88380bad669388ca2e99c7f0673779"),
+        File(path: "vocab.json", bytes: 86_885, sha256: nil),
+        File(path: "tokenizer_config.json", bytes: 1_552, sha256: nil),
+        File(path: "Indic_Open_Model_License.md", bytes: 25_546, sha256: nil),
+    ]
+    static var downloadBytes: Int64 { files.reduce(0) { $0 + $1.bytes } }
+
+    let maxPieceSeconds = 29.5
+    private static let chunkSamples = 480_000
+    private static let encoderFrames = 3001, encoderStates = 376, cacheLength = 320
+    private static let maxTokens = 300
+    private static let negative: Float = -1e4
+    private static let idleUnloadDelay: TimeInterval = MemoryTier.isSmall ? 90 : 5 * 60
+
+    private var directory: URL {
+        Store.directory.appendingPathComponent("models/indic-transcribe-flex-int8", isDirectory: true)
+    }
+
+    private struct Models {
+        let pre: MLModel, enc: MLModel, dec: MLModel
+        let vocab: [String]
+        let prompt: [Int32]
+        let eos: Int
+    }
+
+    private let queue = DispatchQueue(label: "com.youflow.flex", qos: .userInitiated)
+    private var models: Models?                  // queue-confined
+    private var idleUnload: DispatchWorkItem?    // queue-confined
+    private let lock = NSLock()
+    private var preparing: Task<Void, Error>?
+    private var installed = false
+
+    var isReady: Bool { lock.withLock { installed } }
+
+    // MARK: Preparation
+
+    func prepare(progress: (@Sendable (Double) -> Void)?) async throws {
+        let task = lock.withLock {
+            if let running = preparing { return running }
+            let task = Task { try await self.install(progress: progress) }
+            preparing = task
+            return task
+        }
+        do {
+            try await task.value
+        } catch {
+            lock.withLock { if preparing == task { preparing = nil } }
+            throw error
+        }
+    }
+
+    private func install(progress: (@Sendable (Double) -> Void)?) async throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        // Download what is missing or the wrong size; progress is by bytes over all files.
+        let missing = Self.files.filter { file in
+            let size = (try? fm.attributesOfItem(atPath: directory.appendingPathComponent(file.path).path)[.size] as? Int64) ?? nil
+            return size != file.bytes
+        }
+        let total = Double(missing.reduce(0) { $0 + $1.bytes })
+        var done = 0.0
+        for file in missing {
+            let base = done
+            let downloaded = try await ModelDownload(progress: { fraction in
+                progress?((base + fraction * Double(file.bytes)) / max(total, 1))
+            }).run(URL(string: Self.base + file.path)!)
+            defer { try? fm.removeItem(at: downloaded) }
+            let size = (try? fm.attributesOfItem(atPath: downloaded.path)[.size] as? Int64) ?? nil
+            guard size == file.bytes, try file.sha256.map({ try WhisperEngine.sha256(of: downloaded) == $0 }) ?? true else {
+                throw SpeechEngineError.analysisFailed("Bangla model download was corrupted — try again")
+            }
+            let target = directory.appendingPathComponent(file.path)
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            _ = try? fm.removeItem(at: target)
+            try fm.moveItem(at: downloaded, to: target)
+            done += Double(file.bytes)
+        }
+        if !missing.isEmpty { Log.speech.info("Bangla model (Indic-Transcribe-Flex) downloaded") }
+
+        // Compile each package once; the compiled form is kept beside it.
+        for name in ["indic_flex_preprocessor", "indic_flex_encoder", "indic_flex_decoder_stateful"] {
+            let compiled = directory.appendingPathComponent("\(name).mlmodelc")
+            guard !fm.fileExists(atPath: compiled.path) else { continue }
+            let temp = try await MLModel.compileModel(at: directory.appendingPathComponent("\(name).mlpackage"))
+            _ = try? fm.removeItem(at: compiled)
+            try fm.moveItem(at: temp, to: compiled)
+            Log.speech.info("Compiled \(name, privacy: .public)")
+        }
+
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                do {
+                    try self.loadModels()
+                    _ = try self.decode([Float](repeating: 0, count: 16_000), abort: AbortFlag())
+                    self.scheduleIdleUnload()
+                    continuation.resume()
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+        lock.withLock { installed = true }
+        Log.speech.info("Bangla model (Indic-Transcribe-Flex) loaded and warmed")
+    }
+
+    /// Queue-confined.
+    private func loadModels() throws {
+        idleUnload?.cancel()
+        guard models == nil else { return }
+        let config = MLModelConfiguration()
+        config.computeUnits = .all
+        func load(_ name: String) throws -> MLModel {
+            try MLModel(contentsOf: directory.appendingPathComponent("\(name).mlmodelc"), configuration: config)
+        }
+        let vocab = try JSONDecoder().decode([String].self, from: Data(contentsOf: directory.appendingPathComponent("vocab.json")))
+        struct Tokenizer: Decodable {
+            let prompt_ids_by_lang: [String: [Int32]]
+            let eos_id: Int
+        }
+        let tok = try JSONDecoder().decode(Tokenizer.self, from: Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json")))
+        guard let prompt = tok.prompt_ids_by_lang["bn"] else { throw SpeechEngineError.localeUnsupported }
+        models = Models(pre: try load("indic_flex_preprocessor"), enc: try load("indic_flex_encoder"),
+                        dec: try load("indic_flex_decoder_stateful"), vocab: vocab, prompt: prompt, eos: tok.eos_id)
+    }
+
+    func preload() {
+        queue.async {
+            do { try self.loadModels(); self.scheduleIdleUnload() } catch {
+                Log.speech.error("Bangla model failed to load: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    func unload() {
+        queue.async { self.idleUnload?.cancel(); self.models = nil }
+    }
+
+    /// Queue-confined.
+    private func scheduleIdleUnload() {
+        idleUnload?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.models != nil else { return }
+            self.models = nil
+            Log.speech.info("Bangla model unloaded after idle")
+        }
+        idleUnload = item
+        queue.asyncAfter(deadline: .now() + Self.idleUnloadDelay, execute: item)
+    }
+
+    // MARK: Transcription
+
+    func transcribe(_ samples: [Float]) async -> String {
+        let abort = AbortFlag()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                queue.async {
+                    defer { self.scheduleIdleUnload() }
+                    do {
+                        try self.loadModels()
+                        let started = ContinuousClock.now
+                        let text = try self.decode(samples, abort: abort)
+                        let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
+                        Log.speech.info("Flex decode: \(ms, privacy: .public) ms for \(samples.count / 16, privacy: .public) ms of audio")
+                        continuation.resume(returning: WhisperOutputFilter.apply(to: text, prompt: ""))
+                    } catch {
+                        Log.speech.error("Flex decode failed: \(error.localizedDescription, privacy: .public)")
+                        continuation.resume(returning: "")
+                    }
+                }
+            }
+        } onCancel: {
+            abort.set()
+        }
+    }
+
+    /// Queue-confined. One piece of at most 30 s.
+    private func decode(_ samples: [Float], abort: AbortFlag) throws -> String {
+        guard let m = models, !abort.isSet else { return "" }
+        let n = min(samples.count, Self.chunkSamples)
+
+        let audio = try Self.array([1, Self.chunkSamples], .float32)
+        let audioPtr = audio.dataPointer.bindMemory(to: Float.self, capacity: Self.chunkSamples)
+        audioPtr.update(repeating: 0, count: Self.chunkSamples)
+        samples.withUnsafeBufferPointer { audioPtr.update(from: $0.baseAddress!, count: n) }
+        let lens = try Self.array([1], .int32)
+        lens.dataPointer.bindMemory(to: Int32.self, capacity: 1).pointee = Int32(n)
+        let pre = try m.pre.prediction(from: MLDictionaryFeatureProvider(dictionary: ["audio": audio, "sample_lens": lens]))
+        guard let features = pre.featureValue(for: "features")?.multiArrayValue,
+              let featLens = pre.featureValue(for: "feat_lens")?.multiArrayValue else { return "" }
+
+        let mask = try Self.array([1, Self.encoderFrames], .int32)
+        let maskPtr = mask.dataPointer.bindMemory(to: Int32.self, capacity: Self.encoderFrames)
+        let frames = min(featLens[0].intValue, Self.encoderFrames)
+        for i in 0..<Self.encoderFrames { maskPtr[i] = i < frames ? 1 : 0 }
+        let enc = try m.enc.prediction(from: MLDictionaryFeatureProvider(dictionary: ["input_features": features, "attention_mask": mask]))
+        guard let states = enc.featureValue(for: "encoder_states")?.multiArrayValue,
+              let encLens = enc.featureValue(for: "encoder_lengths")?.multiArrayValue else { return "" }
+
+        let cross = try Self.array([1, 1, 1, Self.encoderStates], .float32)
+        let crossPtr = cross.dataPointer.bindMemory(to: Float.self, capacity: Self.encoderStates)
+        let valid = min(encLens[0].intValue, Self.encoderStates)
+        for i in 0..<Self.encoderStates { crossPtr[i] = i < valid ? 0 : Self.negative }
+
+        let state = m.dec.makeState()
+        var ids = m.prompt
+        var position = 0
+        var output: [Int] = []
+        // The prompt in one step (causal mask), then one token per step.
+        var q = ids.count
+        var selfMask = try Self.array([1, 1, q, q], .float32)
+        let promptMask = selfMask.dataPointer.bindMemory(to: Float.self, capacity: q * q)
+        for r in 0..<q { for c in 0..<q { promptMask[r * q + c] = c > r ? Self.negative : 0 } }
+        while output.count < Self.maxTokens, position + q < Self.cacheLength, !abort.isSet {
+            let inputIDs = try Self.array([1, q], .int32)
+            let positions = try Self.array([1, q], .int32)
+            let idPtr = inputIDs.dataPointer.bindMemory(to: Int32.self, capacity: q)
+            let posPtr = positions.dataPointer.bindMemory(to: Int32.self, capacity: q)
+            for i in 0..<q { idPtr[i] = ids[i]; posPtr[i] = Int32(position + i) }
+            let out = try m.dec.prediction(from: MLDictionaryFeatureProvider(dictionary: [
+                "input_ids": inputIDs, "position_ids": positions, "encoder_states": states,
+                "cross_mask": cross, "self_attn_mask": selfMask,
+            ]), using: state)
+            guard let logits = out.featureValue(for: "logits")?.multiArrayValue else { break }
+            let next = Self.argmaxLastRow(logits)
+            position += q
+            if next == m.eos { break }
+            output.append(next)
+            ids = [Int32(next)]
+            q = 1
+            selfMask = try Self.array([1, 1, 1, position + 1], .float32)
+            selfMask.dataPointer.bindMemory(to: Float.self, capacity: position + 1).update(repeating: 0, count: position + 1)
+        }
+        let pieces = output.compactMap { $0 >= 1152 && $0 < m.vocab.count ? m.vocab[$0] : nil }
+        return pieces.joined().replacingOccurrences(of: "\u{2581}", with: " ").trimmingCharacters(in: .whitespaces)
+    }
+
+    private static func array(_ shape: [Int], _ type: MLMultiArrayDataType) throws -> MLMultiArray {
+        try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: type)
+    }
+
+    /// Index of the largest logit in the last row of [1, Q, V], any strides, fp32 or fp16.
+    private static func argmaxLastRow(_ logits: MLMultiArray) -> Int {
+        let shape = logits.shape.map(\.intValue), strides = logits.strides.map(\.intValue)
+        let rows = shape[1], vocab = shape[2]
+        let base = (rows - 1) * strides[1], step = strides[2]
+        var best = 0
+        switch logits.dataType {
+        case .float16:
+            let p = logits.dataPointer.bindMemory(to: Float16.self, capacity: logits.count)
+            var top = -Float.infinity
+            for j in 0..<vocab { let v = Float(p[base + j * step]); if v > top { top = v; best = j } }
+        default:
+            let p = logits.dataPointer.bindMemory(to: Float.self, capacity: logits.count)
+            var top = -Float.infinity
+            for j in 0..<vocab { let v = p[base + j * step]; if v > top { top = v; best = j } }
+        }
+        return best
+    }
+}
+
+/// Macs under 16 GB free models sooner when idle.
+enum MemoryTier {
+    static let isSmall = ProcessInfo.processInfo.physicalMemory < 15 * 1_073_741_824
 }

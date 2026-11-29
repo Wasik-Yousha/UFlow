@@ -190,6 +190,17 @@ enum CorrectionEngine {
         assert(readBack[1].kind == .fix && readBack[1].match == "cloud code"
                && readBack[1].replacement == "Claude Code")
         assert(readBack[2].match == "Supabase" && !readBack[2].isEnabled, "disabled flag lost")
+        // Voice shortcuts: "@said => typed", \n for a new line, round trip
+        // through the file, expand in place, never biased.
+        let shortcutFile = DictionaryStore.serialize([
+            DictionaryEntry(kind: .shortcut, match: "my address", replacement: "12 Lake Road\nDhaka 1212"),
+        ])
+        let shortcut = DictionaryStore.parse(shortcutFile)
+        assert(shortcut.count == 1 && shortcut[0].kind == .shortcut && shortcut[0].match == "my address"
+               && shortcut[0].replacement == "12 Lake Road\nDhaka 1212", "shortcut round trip")
+        assert(DictionaryStore.parse("@sig => Best,\\nYousha").first?.replacement == "Best,\nYousha")
+        assert(apply(build(from: shortcut), to: "Send it to my address please").text
+               == "Send it to 12 Lake Road\nDhaka 1212 please", "shortcut did not expand")
         // "->" is accepted as well as "=>", because people type it.
         assert(DictionaryStore.parse("vercell -> Vercel").first?.replacement == "Vercel")
 
@@ -305,6 +316,123 @@ enum CorrectionEngine {
                       "he how are you kemon acho", "আমি কালকে যাবো", "please check the dashboard"] {
             assert(TextCleaner.mightNeedCleanup(messy), "messy text skipped: \(messy)")
         }
+
+        // Kept recordings are valid 16 kHz mono 16-bit WAV.
+        let wav = Recordings.wav([0, 1, -1, 0.5])
+        assert(wav.count == 44 + 8 && wav.prefix(4) == Data("RIFF".utf8) && wav[8..<12] == Data("WAVE".utf8), "bad WAV header")
+
+        // Automatic mode's English test, on the Apple numbers measured for real clips.
+        func apple(_ pairs: [(String, Double)]) -> AppleTranscript {
+            let words = pairs.map { AppleWord(text: $0.0, confidence: $0.1) }
+            return AppleTranscript(text: pairs.map(\.0).joined(separator: " "),
+                                   confidence: pairs.map(\.1).reduce(0, +) / Double(pairs.count), words: words)
+        }
+        let englishClip = apple([("Push", 0.17), ("the", 0.79), ("latest", 0.90), ("changes", 0.96), ("to", 0.93),
+                                 ("GitHub", 0.92), ("and", 0.84), ("open", 0.97), ("a", 0.98), ("poll", 0.78), ("request.", 0.44)])
+        let banglaClip = apple([("Walekum", 0.51), ("Assalam,", 0.40), ("Armadullah,", 0.30)])
+        let mixedClip = apple([("Okay,", 0.72), ("so", 0.69), ("the", 0.99), ("plan", 0.99), ("is...", 0.39), ("Kalki", 0.14),
+                               ("Shokale", 0.12), ("report,", 0.12), ("Tota,", 0.03), ("Batha,", 0.07)])
+        assert(SpeechEngine.autoIsEnglish(englishClip, unheard: 0), "English clip sent to the Bangla model")
+        assert(!SpeechEngine.autoIsEnglish(banglaClip, unheard: 0.82), "Bangla clip typed as English")
+        assert(!SpeechEngine.autoIsEnglish(mixedClip, unheard: 0), "mixed clip typed as English")
+        assert(!SpeechEngine.autoIsEnglish(englishClip, unheard: 1.0), "unheard speech ignored")
+
+        // Chunker: cut in the middle of a real pause, never before minChunk,
+        // never inside speech.
+        let rate = 16_000
+        func tone(_ seconds: Double) -> [Float] { (0..<Int(seconds * Double(rate))).map { 0.05 * sin(Float($0) * 0.3) } }
+        let speech = tone(11) + [Float](repeating: 0.0005, count: rate * 6 / 10) + tone(3)
+        let cut = WhisperChunker.lastPause(in: speech, notBefore: rate * 10)
+        assert(cut.map { $0 > rate * 11 && $0 < rate * 116 / 10 } == true, "pause not found: \(String(describing: cut))")
+        assert(WhisperChunker.lastPause(in: tone(14), notBefore: rate * 10) == nil, "cut inside speech")
+        let early = tone(4) + [Float](repeating: 0.0005, count: rate) + tone(8)
+        assert(WhisperChunker.lastPause(in: early, notBefore: rate * 10) == nil, "cut before minChunk")
+
+        // Spoken padding: dropped when more follows, never the message itself.
+        for (input, expected) in [
+            ("কিন্তু ধরো তোমাকে একটা কথা বলতে চাচ্ছি সেটা হচ্ছে যে আচ্ছা শোনো যেটা বলতেছিলাম আমাদের কালকে একটা ইভেন্ট আছে",
+             "কিন্তু ধরো আমাদের কালকে একটা ইভেন্ট আছে"),
+            ("তোমাকে একটা কথা বলি সেটা হচ্ছে আচ্ছা শোনো কালকে আমাদের একটা event আছে",
+             "কালকে আমাদের একটা event আছে"),
+            ("আমি যেটা বলছিলাম সেটা ভুল ছিল", "আমি যেটা বলছিলাম সেটা ভুল ছিল"),
+            ("সেটা হচ্ছে না আজকে", "সেটা হচ্ছে না আজকে"),
+            ("আচ্ছা শোনো", "আচ্ছা শোনো"),
+            ("The thing is, we need more time.", "We need more time."),
+            ("Let me tell you something, the build is green.", "The build is green."),
+        ] {
+            let got = PaddingFilter.apply(to: input)
+            assert(got == expected, "padding: \(input) -> \(got)")
+        }
+        assert(PunctuationTidy.apply(to: "That's okay,,, plus the punctuation,. okay.") == "That's okay, plus the punctuation. okay.")
+        assert(PunctuationTidy.apply(to: "আমি যাব , তুমি আসো ।") == "আমি যাব, তুমি আসো।")
+
+        // Long audio: pieces of at most 25 s that cover everything, in order.
+        let long = tone(20) + [Float](repeating: 0.0005, count: rate / 2) + tone(20) + [Float](repeating: 0.0005, count: rate / 2) + tone(15)
+        let pieces = WhisperChunker.pieces(of: long)
+        assert(pieces.first?.lowerBound == 0 && pieces.last?.upperBound == long.count, "pieces don't cover the audio")
+        assert(zip(pieces, pieces.dropFirst()).allSatisfy { $0.upperBound == $1.lowerBound }, "pieces overlap or gap")
+        assert(pieces.allSatisfy { $0.count <= 25 * rate }, "piece over 25 s")
+        assert(pieces.count == 3, "expected cuts at the two pauses, got \(pieces.count)")
+        assert(WhisperChunker.pieces(of: tone(20)).count == 1, "short audio split")
+
+        // Phantom phrases go only when Whisper doubted there was speech.
+        assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.6) == "", "phantom kept")
+        assert(WhisperOutputFilter.apply(to: "ধন্যবাদ।", prompt: "", noSpeech: 0.4) == "", "Bangla phantom kept")
+        assert(WhisperOutputFilter.apply(to: "Thank you.", prompt: "", noSpeech: 0.02) == "Thank you.", "real thanks dropped")
+        assert(WhisperOutputFilter.apply(to: "Thank you, see you tomorrow.", prompt: "", noSpeech: 0.6)
+               == "Thank you, see you tomorrow.", "sentence with thanks dropped")
+
+        // Cursor context: a dictation into the middle of a sentence fits it.
+        let knownWords: (String) -> Bool = { ["send", "the", "and"].contains($0) }
+        for (text, before, expected) in [
+            ("Send it today.", "and ", "send it today."),
+            ("Send it today.", "and", " send it today."),
+            ("Send it today.", "done. ", "Send it today."),
+            ("Send it today.", "done.", " Send it today."),
+            ("Send it today.", "", "Send it today."),
+            ("Send it today.", "ok\n", "Send it today."),
+            ("Sarah will call.", "and ", "Sarah will call."),
+            ("API keys rotate.", "the ", "API keys rotate."),
+            ("I agree.", "and ", "I agree."),
+            ("আমি আসবো", "ok", " আমি আসবো"),
+            ("Send it today.", "(", "Send it today."),
+        ] as [(String, String, String)] {
+            let got = CursorContext.fit(text, after: before, isOrdinary: knownWords)
+            assert(got == expected, "cursor \(before.debugDescription) + \(text) -> \(got)")
+        }
+        assert(CursorContext.fit("Send it.", after: nil, isOrdinary: knownWords) == "Send it.", "unknown cursor changed text")
+
+        // Update check: numeric, never "newer" for a non-version tag.
+        assert(UpdateChecker.isNewer("1.5", than: "1.4.1") && UpdateChecker.isNewer("1.4.2", than: "1.4.1"))
+        assert(!UpdateChecker.isNewer("1.4", than: "1.4.1") && !UpdateChecker.isNewer("1.4.1", than: "1.4.1"))
+        assert(!UpdateChecker.isNewer("models-v1", than: "1.4.1"))
+
+        // Per-app style: layout and the closing period only, never a word.
+        assert(AppStyle.forApp(bundleID: "com.apple.Terminal") == .terminal)
+        assert(AppStyle.forApp(bundleID: "com.jetbrains.intellij") == .code)
+        assert(AppStyle.forApp(bundleID: "com.tinyspeck.slackmacgap") == .chat)
+        assert(AppStyle.forApp(bundleID: "com.apple.mail") == .standard)
+        assert(AppStyle.forApp(bundleID: nil) == .standard)
+        assert(!AppStyle.terminal.allowsLayout && !AppStyle.code.allowsLayout && AppStyle.chat.allowsLayout)
+        for (style, input, expected) in [
+            (AppStyle.chat, "Sounds good, see you at 6.", "Sounds good, see you at 6"),
+            (.chat, "আমি কালকে আসবো।", "আমি কালকে আসবো"),
+            (.chat, "Are you coming?", "Are you coming?"),
+            (.chat, "Done. Sending it now.", "Done. Sending it now."),
+            (.chat, "Wait for it...", "Wait for it..."),
+            (.chat, "Apples, pears, etc.", "Apples, pears, etc."),
+            (.chat, "She moved to the U.S.", "She moved to the U.S."),
+            (.chat, "Hi team,\n\nThe build is green.", "Hi team,\n\nThe build is green."),
+            (.code, "Rename the variable to user count.", "Rename the variable to user count"),
+            (.terminal, "git status\nthen push.", "git status then push"),
+            (.terminal, "Fix the failing test.", "Fix the failing test"),
+            (.standard, "See you at 6.", "See you at 6."),
+        ] {
+            let got = style.apply(to: input)
+            assert(got == expected, "style \(style): \(input) -> \(got)")
+        }
+        assert(TextCleaner.mightNeedCleanup("There are 3 steps. 1st download the app.", layout: false),
+               "ordinal list still needs pass 1")
 
         // Silence gate: a short word in a long hold is speech; faint hiss and
         // the 120 ms start click on their own are not.
@@ -676,6 +804,90 @@ enum FillerFilter {
     }
 }
 
+// MARK: - Spoken padding
+
+/// Phrases that announce speech instead of saying anything: "আচ্ছা শোনো,
+/// তোমাকে একটা কথা বলি, সেটা হচ্ছে যে, যেটা বলছিলাম — কালকে আমাদের একটা
+/// event আছে" is, written down, "কালকে আমাদের একটা event আছে". Removed only
+/// when more speech follows, so a phrase is never the whole message. Only
+/// deletes: every word that stays is exactly as spoken.
+///
+/// Phrases with an ordinary meaning are matched only in their padding form:
+/// "সেটা হচ্ছে যে" (not "সেটা হচ্ছে না", that's not happening), and
+/// "যেটা বলছিলাম" only right after other padding or at the start ("আমি যেটা
+/// বলছিলাম সেটা ভুল" keeps it).
+enum PaddingFilter {
+    /// Always padding when more follows.
+    static let phrases: [[String]] = [
+        "তোমাকে একটা কথা বলতে চাচ্ছি", "তোমাকে একটা কথা বলতে চাই", "তোমাকে একটা কথা বলার ছিল",
+        "তোমাকে একটা জিনিস বলতে চাচ্ছি", "তোমাকে একটা জিনিস বলার ছিল", "তোমাকে একটা কথা বলি",
+        "তোমাকে একটা জিনিস বলি", "তোমাকে এটার কথা বলতে চাচ্ছি", "একটা কথা বলি",
+        "আপনাকে একটা কথা বলি", "আপনাকে একটা কথা বলতে চাচ্ছি",
+        "সেটা হচ্ছে আচ্ছা শোনো", "সেটা হচ্ছে আচ্ছা শুনো", "সেটা হচ্ছে যে", "ব্যাপারটা হচ্ছে যে", "কথাটা হচ্ছে যে", "কথা হচ্ছে যে",
+        "আমার কথাটা খেয়াল করছ", "আমার কথাটা খেয়াল করছো", "আমার কথাটা খেয়াল করো", "আমার কথাটা খেয়াল করেছ",
+        "আমার কথাটা খেয়াল করেছো", "আমার কথাটা শোনো", "আমার কথাটা শুনো",
+        "আচ্ছা শোনো", "আচ্ছা শুনো", "আচ্ছা শোন", "আচ্ছা শুন",
+        "let me tell you something", "the thing is that", "the thing is", "what i'm trying to say is",
+        "you know what i mean", "as i was saying",
+    ].map { $0.split(separator: " ").map(String.init) }.sorted { $0.count > $1.count }
+
+    /// Padding only right after other padding, or at the very start.
+    static let resumes: [[String]] = [
+        "যেটা বলছিলাম", "যেটা বলতেছিলাম", "যেটা বলতেছি", "যা বলছিলাম", "যেটা বলতেছিলাম যে",
+    ].map { $0.split(separator: " ").map(String.init) }.sorted { $0.count > $1.count }
+
+    /// Speech that must follow a phrase for it to go.
+    static let minFollowing = 2
+
+    static func apply(to text: String) -> String {
+        var words = text.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard words.count > minFollowing else { return text }
+        let key = { (w: String) in w.lowercased().trimmingCharacters(in: .punctuationCharacters.union(.symbols)) }
+        var out: [String] = []
+        var i = 0
+        var lastWasPadding = true            // the start counts as "after padding"
+        while i < words.count {
+            func matches(_ phrase: [String]) -> Bool {
+                i + phrase.count + minFollowing <= words.count
+                    && zip(phrase, words[i..<i + phrase.count]).allSatisfy { $0 == key($1) }
+            }
+            if let phrase = phrases.first(where: matches)
+                ?? (lastWasPadding ? resumes.first(where: matches) : nil) {
+                // A sentence end on the phrase's last word belongs to the text before it.
+                if let end = words[i + phrase.count - 1].last, ".?!।".contains(end), let prev = out.indices.last {
+                    out[prev] = out[prev].trimmingCharacters(in: CharacterSet(charactersIn: ",;:")) + String(end)
+                }
+                i += phrase.count
+                lastWasPadding = true
+                continue
+            }
+            out.append(words[i])
+            lastWasPadding = false
+            i += 1
+        }
+        guard out.count != words.count else { return text }
+        words = out
+        // An English sentence start left lower-case by the cut gets its capital.
+        if let first = words.first, let c = first.first, c.isLowercase, c.isASCII,
+           text.first.map({ $0.isUppercase }) == true {
+            words[0] = first.prefix(1).uppercased() + first.dropFirst()
+        }
+        return words.joined(separator: " ")
+    }
+}
+
+/// Tidies punctuation the pipeline can leave behind: ",,," → ",", ",." → ".",
+/// " ," → ",". Never touches a word.
+enum PunctuationTidy {
+    static func apply(to text: String) -> String {
+        text
+            .replacingOccurrences(of: #"\s+([,;:.!?।])"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #"[,;:]+([.!?।])"#, with: "$1", options: .regularExpression)
+            .replacingOccurrences(of: #",{2,}"#, with: ",", options: .regularExpression)
+            .replacingOccurrences(of: #"([.!?।])[,;:]+"#, with: "$1", options: .regularExpression)
+    }
+}
+
 // MARK: - Whisper output filter
 
 /// Drops what Whisper writes that nobody said. Three known failure modes,
@@ -686,7 +898,20 @@ enum FillerFilter {
 /// - prompt echo: on near-silence Whisper can return its initial prompt,
 ///   dictionary terms included (OpenWhispr #1454).
 enum WhisperOutputFilter {
-    static func apply(to text: String, prompt: String) -> String {
+    /// What Whisper writes over near-silence (its training subtitles). A
+    /// dictation that is exactly one of these is dropped only when Whisper
+    /// itself doubted there was speech, so a real "thank you" still types.
+    static let phantoms: Set<String> = [
+        "thank you", "thanks", "thank you so much", "thanks for watching", "thank you for watching",
+        "please subscribe", "subscribe", "like and subscribe", "you", "bye", "bye bye",
+        "ধন্যবাদ", "সাবস্ক্রাইব", "সাবস্ক্রাইব করুন",
+    ]
+    /// ponytail: FreeFlow drops at 0.1 on Groq's large-v3; these fine-tunes
+    /// are uncalibrated, so this sits higher. Lower it if phantoms get through.
+    static let phantomNoSpeech: Float = 0.25
+
+    /// `noSpeech`: the highest no-speech probability over the segments.
+    static func apply(to text: String, prompt: String, noSpeech: Float = 0) -> String {
         let stripped = text
             .replacingOccurrences(of: #"\[[^\]]*\]|\([^)]*\)|[♪♫\x{FFFD}]"#, with: " ", options: .regularExpression)
             .replacingOccurrences(of: #"\s+([,.!?।])"#, with: "$1", options: .regularExpression)
@@ -696,6 +921,9 @@ enum WhisperOutputFilter {
         // "ভাই" that happens to be in it is just the user talking.
         let core = out.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
         if core.split(separator: " ").count >= 3, prompt.contains(core) { return "" }
+        let bare = core.lowercased().replacingOccurrences(of: #"[^\p{L}\p{M}\s]"#, with: "", options: .regularExpression)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if noSpeech >= phantomNoSpeech, phantoms.contains(bare) { return "" }
         return out
     }
 

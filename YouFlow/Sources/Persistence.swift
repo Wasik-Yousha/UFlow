@@ -44,10 +44,27 @@ enum Store {
 ///   It is fed to the engine as bias, and it also normalises its own spelling
 ///   afterwards (so "anthropic" and "Anthropic" both land as "Anthropic").
 /// - `.fix` is a correction pair: when you hear X, write Y.
+/// - `.shortcut` is a voice shortcut: say a phrase, get saved text (an email
+///   address, a signature, an address over several lines). Never fed to the
+///   engine as bias — the expansion isn't something anyone says.
 struct DictionaryEntry: Identifiable, Hashable, Codable {
     enum Kind: String, Codable, CaseIterable {
-        case term, fix
-        var label: String { self == .term ? "TERM" : "FIX" }
+        case term, fix, shortcut
+        var label: String {
+            switch self {
+            case .term: return "TERM"
+            case .fix: return "FIX"
+            case .shortcut: return "SHORTCUT"
+            }
+        }
+        /// For pickers and filters.
+        var name: String {
+            switch self {
+            case .term: return "Word or phrase"
+            case .fix: return "Correction"
+            case .shortcut: return "Shortcut"
+            }
+        }
     }
 
     var id = UUID()
@@ -104,7 +121,7 @@ extension DictionaryEntry {
         let target = (kind == .term ? source : replacement).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty else { return nil }
 
-        if kind == .fix, source.compare(target, options: .caseInsensitive) == .orderedSame {
+        if kind != .term, source.compare(target, options: .caseInsensitive) == .orderedSame {
             return .noop
         }
         if source.count < 3 { return .tooShort }
@@ -188,7 +205,7 @@ final class DictionaryStore: ObservableObject {
     func biasTerms(limit: Int = 40) -> [String] {
         var seen = Set<String>()
         var out: [String] = []
-        for entry in entries where entry.isEnabled {
+        for entry in entries where entry.isEnabled && entry.kind != .shortcut {
             let term = entry.biasTerm.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !term.isEmpty, seen.insert(term.lowercased()).inserted else { continue }
             out.append(term)
@@ -239,6 +256,8 @@ final class DictionaryStore: ObservableObject {
     # One entry per line.
     #   A word or phrase to recognise:   Anthropic
     #   A correction, heard => written:  cloud code => Claude Code
+    #   A voice shortcut, @said => typed: @my email => me@example.com
+    #     (\\n in a shortcut starts a new line: @my address => 12 Road\\nDhaka)
     #
     # Matching is whole-word and case-insensitive, and the words of a phrase may
     # be joined by spaces, hyphens or nothing at all — "cloud code" also catches
@@ -256,6 +275,9 @@ final class DictionaryStore: ObservableObject {
             switch entry.kind {
             case .term: out += "\(prefix)\(entry.match)\n"
             case .fix:  out += "\(prefix)\(entry.match) => \(entry.replacement)\n"
+            case .shortcut:
+                let typed = entry.replacement.replacingOccurrences(of: "\n", with: "\\n")
+                out += "\(prefix)@\(entry.match) => \(typed)\n"
             }
         }
         return out
@@ -280,6 +302,13 @@ final class DictionaryStore: ObservableObject {
                 let from = parts[0].trimmingCharacters(in: .whitespaces)
                 let to = parts.dropFirst().joined(separator: arrow).trimmingCharacters(in: .whitespaces)
                 guard !from.isEmpty, !to.isEmpty else { return nil }
+                if from.hasPrefix("@") {
+                    let said = String(from.dropFirst()).trimmingCharacters(in: .whitespaces)
+                    guard !said.isEmpty else { return nil }
+                    return DictionaryEntry(kind: .shortcut, match: said,
+                                           replacement: to.replacingOccurrences(of: "\\n", with: "\n"),
+                                           isEnabled: enabled)
+                }
                 return DictionaryEntry(kind: .fix, match: from, replacement: to, isEnabled: enabled)
             }
             return DictionaryEntry(kind: .term, match: line, isEnabled: enabled)
@@ -309,6 +338,19 @@ struct TranscriptRecord: Identifiable, Hashable, Codable {
     var duration: TimeInterval
     var text: String
     var corrections: [AppliedCorrection] = []
+    /// Set when this came from an audio file (a voice note), not the mic.
+    /// Optional so history saved before it existed still loads.
+    var fileName: String?
+    /// "Keep recordings" on: the saved audio (a file in `Recordings.directory`).
+    var audioFile: String?
+    /// The language mode it was dictated in (`SpeechLanguage.rawValue`).
+    var mode: String?
+    /// What the user says the text should have been ("Correct text…"): the
+    /// right answer for measuring accuracy on their own speech.
+    var correctedText: String?
+
+    /// What to show and copy: the user's correction when there is one.
+    var displayText: String { correctedText ?? text }
 
     var timeLabel: String {
         let f = DateFormatter()
@@ -339,13 +381,34 @@ final class TranscriptStore: ObservableObject {
 
     func delete(_ record: TranscriptRecord) {
         records.removeAll { $0.id == record.id }
+        Recordings.delete(record.audioFile)
+        save()
+    }
+
+    /// "Correct text…": nil or the same as the transcript clears it.
+    func setCorrection(_ text: String?, for id: UUID) {
+        guard let i = records.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines)
+        records[i].correctedText = (trimmed?.isEmpty ?? true) || trimmed == records[i].text ? nil : trimmed
         save()
     }
 
     func deleteAll() {
+        records.forEach { Recordings.delete($0.audioFile) }
         records.removeAll()
         save()
     }
+
+    /// Clears one tab's worth: dictations or voice notes.
+    func deleteAll(where shouldDelete: (TranscriptRecord) -> Bool) {
+        records.filter(shouldDelete).forEach { Recordings.delete($0.audioFile) }
+        records.removeAll(where: shouldDelete)
+        save()
+    }
+
+    /// Dictations only (not voice notes): what "Paste Last Dictation" means.
+    var dictations: [TranscriptRecord] { records.filter { $0.fileName == nil } }
+    var voiceNotes: [TranscriptRecord] { records.filter { $0.fileName != nil } }
 
     private func load() {
         guard let data = try? Data(contentsOf: Store.transcriptsFile),
@@ -530,6 +593,12 @@ final class AppSettings: ObservableObject {
         static let launchAtLogin = "ui.launchAtLogin"
         static let learnFromCorrections = "dictionary.learnFromCorrections"
         static let cleanupEnabled = "cleanup.enabled"
+        static let formatForApp = "cleanup.formatForApp"
+        static let checkForUpdates = "ui.checkForUpdates"
+        static let chunkWhileTalking = "engine.chunkWhileTalking"
+        static let keepRecordings = "history.keepRecordings"
+        static let dropPadding = "cleanup.dropPadding"
+        static let polishCleanup = "cleanup.polish"
     }
 
     private let defaults = UserDefaults.standard
@@ -564,6 +633,38 @@ final class AppSettings: ObservableObject {
     /// default, but it does nothing until the model is downloaded in Settings.
     @Published var cleanupEnabled: Bool {
         didSet { defaults.set(cleanupEnabled, forKey: Key.cleanupEnabled) }
+    }
+
+    /// Layout and the closing period follow the app the text lands in
+    /// (`AppStyle`). On by default; works with or without the clean-up model.
+    @Published var formatForApp: Bool {
+        didSet { defaults.set(formatForApp, forKey: Key.formatForApp) }
+    }
+
+    /// Clean-up polishes like an editor (filler, padding, abandoned starts
+    /// cut; meaning checked). Off: only proven slips go.
+    @Published var polishCleanup: Bool {
+        didSet { defaults.set(polishCleanup, forKey: Key.polishCleanup) }
+    }
+
+    /// Spoken padding ("আচ্ছা শোনো, তোমাকে একটা কথা বলি…") is left out.
+    @Published var dropPadding: Bool {
+        didSet { defaults.set(dropPadding, forKey: Key.dropPadding) }
+    }
+
+    /// Opt-in: each dictation's audio is saved locally beside its text.
+    @Published var keepRecordings: Bool {
+        didSet { defaults.set(keepRecordings, forKey: Key.keepRecordings) }
+    }
+
+    /// Bangla modes: Whisper starts on long dictations at each pause.
+    @Published var chunkWhileTalking: Bool {
+        didSet { defaults.set(chunkWhileTalking, forKey: Key.chunkWhileTalking) }
+    }
+
+    /// Once a day, an anonymous request to GitHub for the latest release.
+    @Published var checkForUpdates: Bool {
+        didSet { defaults.set(checkForUpdates, forKey: Key.checkForUpdates) }
     }
 
     @Published var appearance: AppearancePreference {
@@ -602,6 +703,12 @@ final class AppSettings: ObservableObject {
         showMenuBarItem = defaults.object(forKey: Key.menuBar) as? Bool ?? true
         learnFromCorrections = defaults.object(forKey: Key.learnFromCorrections) as? Bool ?? false
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
+        formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
+        checkForUpdates = defaults.object(forKey: Key.checkForUpdates) as? Bool ?? true
+        chunkWhileTalking = defaults.object(forKey: Key.chunkWhileTalking) as? Bool ?? true
+        keepRecordings = defaults.object(forKey: Key.keepRecordings) as? Bool ?? false
+        dropPadding = defaults.object(forKey: Key.dropPadding) as? Bool ?? true
+        polishCleanup = defaults.object(forKey: Key.polishCleanup) as? Bool ?? true
         launchAtLogin = defaults.object(forKey: Key.launchAtLogin) as? Bool ?? true
         appearance = (defaults.string(forKey: Key.appearance)
             .flatMap(AppearancePreference.init(rawValue:))) ?? .system
@@ -643,5 +750,65 @@ final class AppSettings: ObservableObject {
 
     var hotkeyTrigger: HotkeyManager.Trigger {
         .init(modifierKeyCode: modifierKeyCode, triggerKeyCode: triggerKeyCode)
+    }
+}
+
+
+// MARK: - Recordings (opt-in)
+
+/// Dictation audio kept on the Mac when "Keep recordings to improve accuracy"
+/// is on: 16-bit 16 kHz mono WAV, named by the transcript's id, newest
+/// `limit` kept. Never uploaded; deleted with its history entry.
+enum Recordings {
+    static let limit = 300
+    static var directory: URL { Store.directory.appendingPathComponent("recordings", isDirectory: true) }
+
+    /// Writes the samples and returns the file name, nil on failure.
+    static func save(_ samples: [Float], id: UUID) -> String? {
+        guard !samples.isEmpty else { return nil }
+        let name = "\(id.uuidString).wav"
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try wav(samples).write(to: directory.appendingPathComponent(name), options: .atomic)
+            prune()
+            return name
+        } catch {
+            Log.app.error("Could not save recording: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    static func delete(_ name: String?) {
+        guard let name else { return }
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent(name))
+    }
+
+    static var count: Int {
+        (try? FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasSuffix(".wav") }.count) ?? 0
+    }
+
+    static func deleteAll() { try? FileManager.default.removeItem(at: directory) }
+
+    /// Oldest files beyond `limit` go.
+    private static func prune() {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey]),
+              files.count > limit else { return }
+        let dated = files.map { ($0, (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast) }
+        for (url, _) in dated.sorted(by: { $0.1 < $1.1 }).prefix(files.count - limit) { try? fm.removeItem(at: url) }
+    }
+
+    /// 16-bit PCM WAV, 16 kHz mono.
+    static func wav(_ samples: [Float], sampleRate: Int = 16_000) -> Data {
+        var data = Data()
+        func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
+        let bytes = samples.count * 2
+        data.append(contentsOf: Array("RIFF".utf8)); put(UInt32(36 + bytes)); data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8)); put(UInt32(16)); put(UInt16(1)); put(UInt16(1))
+        put(UInt32(sampleRate)); put(UInt32(sampleRate * 2)); put(UInt16(2)); put(UInt16(16))
+        data.append(contentsOf: Array("data".utf8)); put(UInt32(bytes))
+        data.reserveCapacity(44 + bytes)
+        for s in samples { put(Int16(max(-1, min(1, s)) * 32767)) }
+        return data
     }
 }

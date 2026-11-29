@@ -93,10 +93,23 @@ struct SettingsView: View {
                 Text(app.settings.language.detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if app.settings.language.usesBanglaModel {
+                    // Required by the model's licence (Indic Open Model License v1.0).
+                    Text("Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
                 if app.settings.language.usesWhisper {
                     Text(app.engineDetailText)
                         .font(.callout)
                         .foregroundStyle(Tok.C.accent)
+                    Toggle("Transcribe long dictations while I talk", isOn: Binding(
+                        get: { app.settings.chunkWhileTalking },
+                        set: { app.settings.chunkWhileTalking = $0 }
+                    ))
+                    Text("After 10 seconds, Bangla is transcribed at each pause while you keep talking, so letting go only waits for the last few seconds. Same model, no extra memory; uses a little more battery while you talk.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
                 }
 
                 Picker("Model", selection: Binding(
@@ -147,10 +160,14 @@ struct SettingsView: View {
                     get: { app.settings.launchAtLogin },
                     set: { app.settings.launchAtLogin = $0 }
                 ))
+                Toggle("Check for updates", isOn: Binding(
+                    get: { app.settings.checkForUpdates },
+                    set: { app.settings.checkForUpdates = $0 }
+                ))
             } header: {
                 Text("Interface")
             } footer: {
-                Text("Appearance applies to the window and the floating recorder bar together.")
+                Text("Appearance applies to the window and the floating recorder bar together. The update check asks GitHub once a day for the latest release number — it sends nothing about you or what you dictate — and shows \u{201C}Update Available\u{201D} in the menu bar when there is one.")
                     .foregroundStyle(.secondary)
             }
 
@@ -171,6 +188,24 @@ struct SettingsView: View {
                 Text("When you fix a word UFlow misheard right after dictating — \u{201C}cloud code\u{201D} to \u{201C}Claude Code\u{201D} — it suggests a correction in the Dictionary tab for you to add or dismiss. To spot the fix it reads the text field once after pasting and again about 25 seconds later, or when you next dictate. Only the corrected word pairs are kept, never the text around them, and nothing leaves your Mac. Password fields are never read. Uses the Accessibility permission.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+
+                Toggle("Keep recordings to improve accuracy", isOn: Binding(
+                    get: { app.settings.keepRecordings },
+                    set: { app.settings.keepRecordings = $0 }
+                ))
+                Text("Saves each dictation's audio on this Mac, next to its text. When something comes out wrong, choose \u{201C}Correct text\u{2026}\u{201D} on it in Transcriptions: the recording and your correction become a test case, so accuracy is measured on your own voice. The newest \(Recordings.limit) are kept; deleting an entry deletes its recording. Never uploaded.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                LabeledContent("Recordings") {
+                    HStack(spacing: 8) {
+                        Text("\(Recordings.count)").monospacedDigit().foregroundStyle(.secondary)
+                        Button("Show") {
+                            try? FileManager.default.createDirectory(at: Recordings.directory, withIntermediateDirectories: true)
+                            NSWorkspace.shared.open(Recordings.directory)
+                        }
+                        Button("Delete All") { Recordings.deleteAll() }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -202,6 +237,31 @@ private struct CleanupSection: View {
                 set: { app.settings.cleanupEnabled = $0 }
             ))
             .disabled(!cleanup.isReady)
+
+            Toggle("Polish like an editor", isOn: Binding(
+                get: { app.settings.polishCleanup },
+                set: { app.settings.polishCleanup = $0 }
+            ))
+            .disabled(!cleanup.isReady)
+            Text("Cuts filler, padding and abandoned starts and keeps only your corrections (\u{201C}পাঁচটায় না না ছয়টায়\u{201D} → \u{201C}ছয়টায়\u{201D}), like Wispr or Gemini — but every word it keeps is exactly the word you said, in your own dialect, and it can never drop না/not, a number or a name. Off: only obvious slips are removed.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            Toggle("Leave out spoken padding", isOn: Binding(
+                get: { app.settings.dropPadding },
+                set: { app.settings.dropPadding = $0 }
+            ))
+            Text("\u{201C}আচ্ছা শোনো, তোমাকে একটা কথা বলি, সেটা হচ্ছে যে — কালকে আমাদের একটা event আছে\u{201D} is typed as \u{201C}কালকে আমাদের একটা event আছে\u{201D}. Also \u{201C}the thing is\u{201D}, \u{201C}let me tell you something\u{201D}. Only removes these phrases, never changes a word. Works without the clean-up model.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+            Toggle("Format for the app I'm in", isOn: Binding(
+                get: { app.settings.formatForApp },
+                set: { app.settings.formatForApp = $0 }
+            ))
+            Text("In code editors and terminals: no lists or paragraphs, and no period after a one-liner. Terminals also get no line breaks, so a paste can't run a command. In chat apps a one-line message has no closing period. Mail, notes and everything else are unchanged. Your words are never changed.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
             if cleanup.choices.count > 1 {
                 Picker("Model", selection: Binding(

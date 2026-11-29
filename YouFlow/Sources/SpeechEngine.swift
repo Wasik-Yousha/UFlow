@@ -34,11 +34,14 @@ private actor CompletionRace {
 
 /// Unifies the result types of SpeechTranscriber and DictationTranscriber so a
 /// single consumption path can drain either backend's results stream.
+@available(macOS 26, *)
 protocol TextualSpeechResult: SpeechModuleResult {
     var text: AttributedString { get }
 }
 
+@available(macOS 26, *)
 extension SpeechTranscriber.Result: TextualSpeechResult {}
+@available(macOS 26, *)
 extension DictationTranscriber.Result: TextualSpeechResult {}
 
 // MARK: - Accumulator
@@ -172,6 +175,9 @@ enum SpeechEngineError: LocalizedError {
     case microphoneFormatUnavailable
     case audioStartFailed(String)
     case analysisFailed(String)
+    case speechPermissionDenied
+    case unreadableFile(String)
+    case fileTooLong(Int)
 
     var errorDescription: String? {
         switch self {
@@ -183,6 +189,12 @@ enum SpeechEngineError: LocalizedError {
         case .microphoneFormatUnavailable: return "Microphone input format is unavailable."
         case .audioStartFailed(let detail): return "Could not start audio capture: \(detail)"
         case .analysisFailed(let detail): return "Transcription failed: \(detail)"
+        case .unreadableFile(let name):
+            return "\u{201C}\(name)\u{201D} isn't an audio file this Mac can read."
+        case .fileTooLong(let minutes):
+            return "That recording is longer than \(minutes) minutes. Voice notes up to \(minutes) minutes are supported."
+        case .speechPermissionDenied:
+            return "English dictation on this macOS needs Speech Recognition. Allow UFlow in System Settings → Privacy & Security → Speech Recognition."
         }
     }
 }
@@ -225,6 +237,9 @@ enum BackendPreference: String, CaseIterable, Codable, Sendable {
 /// Bangla script.
 enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     case english
+    /// One mode for both: English sentences go to Apple's English model,
+    /// anything with Bangla to the Bangla model (Indic-Transcribe-Flex).
+    case auto
     case banglish
     case bangla
     case banglaOnly
@@ -233,12 +248,16 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
 
     /// Apple's English model listens alongside Whisper and takes the
     /// sentences that were spoken in English.
-    var usesEnglishCompanion: Bool { self == .banglish || self == .bangla }
+    var usesEnglishCompanion: Bool { self == .banglish || self == .bangla || self == .auto }
+
+    /// Runs on the Bangla-only model (Flex on macOS 15+), not the code-switch one.
+    var usesBanglaModel: Bool { self == .banglaOnly || self == .auto }
 
     /// Caption on the recording HUD.
     var shortLabel: String {
         switch self {
         case .english: "EN"
+        case .auto: "Auto"
         case .banglish: "Banglish"
         case .bangla: "EN+বাংলা"
         case .banglaOnly: "বাংলা"
@@ -248,6 +267,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     var label: String {
         switch self {
         case .english: "English"
+        case .auto: "Automatic (English + Bangla)"
         case .banglish: "English + Banglish"
         case .bangla: "English + Bangla"
         case .banglaOnly: "Bangla"
@@ -257,9 +277,10 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     var detail: String {
         switch self {
         case .english: "Apple's streaming model. Fastest; English only."
+        case .auto: "Speak English, Bangla or both — no switching. English sentences are typed by Apple's English model the moment you let go; anything with Bangla goes to Indic-Transcribe-Flex, the most accurate Bangla model we measured, and is typed in Bangla script (English words inside a Bangla sentence too, like \"প্রম্পট\"). One-time 1.1 GB download (macOS 15 and later)."
         case .banglish: "English words stay English and Bangla is typed as Banglish, even in the same sentence (\"My name is Yusha mane amar nam iusha\"). One-time 539 MB download; text appears a moment after you let go."
         case .bangla: "English words stay English and Bangla is typed in Bangla script, even in the same sentence (\"My name is Yusha মানে আমার নাম ইউশা\"). One-time 539 MB download; text appears a moment after you let go."
-        case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). One-time 640 MB download; text appears a moment after you let go."
+        case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). Uses Indic-Transcribe-Flex, the most accurate Bangla model we measured: one-time 1.1 GB download (macOS 15 and later; 640 MB Whisper model on macOS 14). Text appears a moment after you let go."
         }
     }
 }
@@ -281,6 +302,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
 /// - The engine is an actor, structurally preventing overlapping sessions.
 actor SpeechEngine {
     /// Freshly-built module set for one session.
+    @available(macOS 26, *)
     private enum Backend {
         case transcriber(SpeechTranscriber)
         case dictation(DictationTranscriber)
@@ -295,10 +317,8 @@ actor SpeechEngine {
 
     /// Live per-session state.
     private struct ActiveSession {
-        let analyzer: SpeechAnalyzer
+        let recognizer: any AppleRecognizer
         let capture: MicCapture
-        let inputContinuation: AsyncStream<AnalyzerInput>.Continuation
-        let consumerTask: Task<Void, Never>
         let accumulator: TranscriptAccumulator
         let startedAt: ContinuousClock.Instant
         let yielded: YieldCounter
@@ -306,12 +326,26 @@ actor SpeechEngine {
         let collector: SampleCollector?
         /// The mode at key-down; a switch mid-recording applies to the next one.
         let language: SpeechLanguage
+        /// Long Bangla dictations: Whisper already working on earlier pauses.
+        let chunker: WhisperChunker?
+        /// English mode with "Keep recordings" on: the audio at 16 kHz mono.
+        let archive: SampleCollector?
     }
 
     // Preparation results (launch time).
     private var resolvedLocale: Locale?
     private var prefersDictationFallback = false
     private(set) var preparedFormat: AVAudioFormat?
+    /// macOS 14–15 only: Apple's older recognizer, held to on-device use.
+    private var legacyRecognizer: SFSpeechRecognizer?
+
+    /// Debug builds: `UFLOW_LEGACY_SPEECH=1` runs the macOS 14–15 path on a
+    /// newer Mac, so it can be tested without an old one.
+    #if DEBUG
+    static let forceLegacySpeech = ProcessInfo.processInfo.environment["UFLOW_LEGACY_SPEECH"] != nil
+    #else
+    static let forceLegacySpeech = false
+    #endif
 
     private var activeSession: ActiveSession?
 
@@ -320,6 +354,30 @@ actor SpeechEngine {
         let capture: MicCapture
         let collector: SampleCollector
         let language: SpeechLanguage
+        let chunker: WhisperChunker?
+    }
+
+    /// Bangla modes: transcribe what was said before each pause while the
+    /// user keeps talking (Settings → Language). On by default.
+    private var chunkWhileTalking = true
+
+    func setChunkWhileTalking(_ enabled: Bool) { chunkWhileTalking = enabled }
+
+    /// "Keep recordings to improve accuracy" (off by default): the last
+    /// dictation's audio, 16 kHz mono, for AppState to save beside its text.
+    private var keepRecordings = false
+    private var lastRecording: [Float]?
+
+    func setKeepRecordings(_ enabled: Bool) { keepRecordings = enabled; if !enabled { lastRecording = nil } }
+
+    /// The audio of the dictation just collected, once.
+    func takeLastRecording() -> [Float]? {
+        defer { lastRecording = nil }
+        return lastRecording
+    }
+
+    private func makeChunker(for collector: SampleCollector, mode: SpeechLanguage) -> WhisperChunker? {
+        chunkWhileTalking ? WhisperChunker(engine: whisperEngine(for: mode), collector: collector) : nil
     }
 
     /// The microphone, started at key-down before the hold is confirmed, so
@@ -403,12 +461,27 @@ actor SpeechEngine {
     private let banglaWhisper = WhisperEngine(model: .bangla)
     private let banglishWhisper = WhisperEngine(model: .banglish)
     /// The Whisper model for the current mode.
-    private var whisper: WhisperEngine { whisperEngine(for: language) }
+    private var whisper: any BanglaRecognizer { whisperEngine(for: language) }
+
+    /// Bangla mode's model on macOS 15+: Indic-Transcribe-Flex (see FlexEngine
+    /// for why). Nil before macOS 15, where Bangla mode runs on Whisper.
+    /// Debug builds: UFLOW_WHISPER_BANGLA=1 keeps Whisper, for comparisons.
+    private lazy var flex: (any BanglaRecognizer)? = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["UFLOW_WHISPER_BANGLA"] != nil { return nil }
+        #endif
+        if #available(macOS 15, *) { return FlexEngine() }
+        return nil
+    }()
+    /// Flex could not be installed or loaded this launch: Whisper stands in.
+    private var flexFailed = false
     /// Bangla only: the Bangla model (best pure Bangla). Both "English +"
     /// modes: the code-switch model, the only one that keeps English words in
     /// English letters mid-sentence.
-    private func whisperEngine(for language: SpeechLanguage) -> WhisperEngine {
-        language == .banglaOnly ? banglaWhisper : banglishWhisper
+    private func whisperEngine(for language: SpeechLanguage) -> any BanglaRecognizer {
+        guard language.usesBanglaModel else { return banglishWhisper }
+        if let flex, !flexFailed { return flex }
+        return banglaWhisper
     }
     private var whisperSession: WhisperSession?
 
@@ -462,8 +535,13 @@ actor SpeechEngine {
 
     /// The backend actually in use, for display.
     var activeBackendName: String {
-        if language.usesWhisper { return whisper.isReady ? "Whisper (on-device)" : "Not ready" }
+        if language.usesWhisper {
+            let engine = whisper
+            guard engine.isReady else { return "Not ready" }
+            return engine is WhisperEngine ? "Whisper (on-device)" : "Indic-Transcribe-Flex (on-device)"
+        }
         guard resolvedLocale != nil else { return "Not ready" }
+        if legacyRecognizer != nil { return "Apple (on-device)" }
         return prefersDictationFallback ? "Dictation" : "Apple (streaming)"
     }
 
@@ -475,8 +553,17 @@ actor SpeechEngine {
     /// - Parameter progressHandler: receives asset download progress (0…1).
     func prepare(progressHandler: (@Sendable (Double) -> Void)? = nil) async throws {
         if language.usesWhisper {
-            let requested = language, engine = whisper
-            try await engine.prepare(progress: progressHandler)
+            let requested = language
+            var engine = whisper
+            do {
+                try await engine.prepare(progress: progressHandler)
+            } catch where engine === flex && !flexFailed {
+                // A failed download or load must not leave Bangla mode dead.
+                Log.speech.error("Bangla model unavailable (\(error.localizedDescription, privacy: .public)) — using Whisper")
+                flexFailed = true
+                engine = banglaWhisper
+                try await engine.prepare(progress: progressHandler)
+            }
             // The user switched modes while this downloaded or loaded: that
             // model may not be needed now, and the newer prepare owns the rest.
             guard language == requested else {
@@ -487,6 +574,12 @@ actor SpeechEngine {
             // utterances that turn out to be pure English. Optional: without
             // it, Whisper handles everything.
             guard language.usesEnglishCompanion else { return }
+            // Routing between the two is tuned on SpeechAnalyzer's word
+            // confidence; before macOS 26 Whisper writes everything.
+            guard #available(macOS 26, *), !Self.forceLegacySpeech else {
+                Log.speech.notice("English companion needs macOS 26 — Whisper writes everything")
+                return
+            }
             do {
                 try await prepareApple(progressHandler: nil)
             } catch {
@@ -499,6 +592,10 @@ actor SpeechEngine {
 
     private func prepareApple(progressHandler: (@Sendable (Double) -> Void)?) async throws {
         guard resolvedLocale == nil else { return }
+        guard #available(macOS 26, *), !Self.forceLegacySpeech else {
+            try await prepareLegacyApple()
+            return
+        }
 
         let requestedLocale = Locale(identifier: "en-US")
         let useFallback: Bool
@@ -543,6 +640,25 @@ actor SpeechEngine {
         Log.speech.info("SpeechAnalyzer prewarmed and released (format=\(format?.description ?? "nil", privacy: .public))")
     }
 
+    /// macOS 14–15: SFSpeechRecognizer, only if it can run on this Mac. It is
+    /// never allowed to send audio to Apple's servers — UFlow's promise is
+    /// that the voice stays on the machine — so no on-device model means no
+    /// English, not a quiet upload.
+    private func prepareLegacyApple() async throws {
+        let status = await withCheckedContinuation { (done: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
+            SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0) }
+        }
+        guard status == .authorized else { throw SpeechEngineError.speechPermissionDenied }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.supportsOnDeviceRecognition else {
+            throw SpeechEngineError.localeUnsupported
+        }
+        legacyRecognizer = recognizer
+        resolvedLocale = recognizer.locale
+        Log.speech.info("Using SFSpeechRecognizer on-device (pre-macOS 26)")
+    }
+
+    @available(macOS 26, *)
     private func ensureAssets(
         for modules: [any SpeechModule],
         progressHandler: (@Sendable (Double) -> Void)?
@@ -567,6 +683,7 @@ actor SpeechEngine {
 
     /// The streaming preset plus per-word confidence, which the Bangla modes
     /// use to tell an English utterance from a Bangla one.
+    @available(macOS 26, *)
     private static func makeTranscriber(_ locale: Locale) -> SpeechTranscriber {
         let preset = SpeechTranscriber.Preset.progressiveTranscription
         return SpeechTranscriber(locale: locale,
@@ -577,6 +694,7 @@ actor SpeechEngine {
 
     /// Builds a fresh module set for a new session. Cheap: the underlying
     /// models remain resident via process-lifetime retention.
+    @available(macOS 26, *)
     private func makeBackend() throws -> Backend {
         guard let locale = resolvedLocale else { throw SpeechEngineError.notPrepared }
         if prefersDictationFallback {
@@ -615,6 +733,57 @@ actor SpeechEngine {
         defer { if !started { capture.stop() } }
         let hardwareFormat = capture.format
 
+        let accumulator = TranscriptAccumulator()
+        let recognizer: any AppleRecognizer
+        if #available(macOS 26, *), !Self.forceLegacySpeech {
+            recognizer = try await startAnalyzer(hardwareFormat: hardwareFormat, accumulator: accumulator)
+        } else {
+            guard let legacy = legacyRecognizer, legacy.isAvailable else { throw SpeechEngineError.notPrepared }
+            recognizer = LegacyRecognizer(recognizer: legacy, bias: biasTerms, accumulator: accumulator)
+        }
+
+        // Bangla modes: Whisper hears the same buffers, at its own 16 kHz mono.
+        // English mode keeps that copy only when recordings are kept.
+        lastRecording = nil
+        let archive: SampleCollector? = keepRecordings && collector == nil ? SampleCollector() : nil
+        let monoSink = collector ?? archive
+        let whisperFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
+                                          channels: 1, interleaved: false)!
+        let whisperConverter = monoSink != nil && whisperFormat != hardwareFormat
+            ? AVAudioConverter(from: hardwareFormat, to: whisperFormat) : nil
+
+        // Lightweight realtime tap: convert the buffer and yield it onward.
+        let counter = YieldCounter()
+        // Audio captured before this point is replayed first, in order.
+        capture.attach { buffer in
+            onLevel?(Self.normalizedLevel(of: buffer))
+            if let monoSink, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
+               let channel = mono.floatChannelData?[0] {
+                monoSink.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
+            }
+            if recognizer.append(buffer) { counter.count += 1 }
+        }
+        started = true
+
+        activeSession = ActiveSession(
+            recognizer: recognizer,
+            capture: capture,
+            accumulator: accumulator,
+            startedAt: ContinuousClock.now,
+            yielded: counter,
+            collector: collector,
+            language: language,
+            chunker: collector.flatMap { makeChunker(for: $0, mode: language) },
+            archive: archive
+        )
+        Log.speech.info("Recording started")
+    }
+
+    /// macOS 26: a fresh SpeechAnalyzer over an AsyncStream of mic buffers,
+    /// its results already being drained.
+    @available(macOS 26, *)
+    private func startAnalyzer(hardwareFormat: AVAudioFormat,
+                               accumulator: TranscriptAccumulator) async throws -> ModernRecognizer {
         let backend = try makeBackend()
         let modules = backend.modules
 
@@ -625,8 +794,6 @@ actor SpeechEngine {
         ) ?? hardwareFormat
         let converter: AVAudioConverter? =
             targetFormat != hardwareFormat ? AVAudioConverter(from: hardwareFormat, to: targetFormat) : nil
-
-        let accumulator = TranscriptAccumulator()
 
         // Audio flows into the analyzer through this stream. Unbounded buffering
         // keeps realtime capture safe: short dictations hold trivial memory.
@@ -668,48 +835,17 @@ actor SpeechEngine {
             consumerTask.cancel()
             throw SpeechEngineError.analysisFailed(error.localizedDescription)
         }
-
-        // Bangla modes: Whisper hears the same buffers, at its own 16 kHz mono.
-        let whisperFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
-                                          channels: 1, interleaved: false)!
-        let whisperConverter = collector != nil && whisperFormat != hardwareFormat
-            ? AVAudioConverter(from: hardwareFormat, to: whisperFormat) : nil
-
-        // Lightweight realtime tap: convert the buffer and yield it onward.
-        let counter = YieldCounter()
-        // Audio captured before this point is replayed first, in order.
-        capture.attach { buffer in
-            onLevel?(Self.normalizedLevel(of: buffer))
-            if let collector, let mono = Self.converted(buffer, with: whisperConverter, to: whisperFormat),
-               let channel = mono.floatChannelData?[0] {
-                collector.append(UnsafeBufferPointer(start: channel, count: Int(mono.frameLength)))
-            }
-            guard let output = Self.converted(buffer, with: converter, to: targetFormat) else { return }
-            counter.count += 1
-            continuation.yield(AnalyzerInput(buffer: output))
-        }
-        started = true
-
-        activeSession = ActiveSession(
-            analyzer: analyzer,
-            capture: capture,
-            inputContinuation: continuation,
-            consumerTask: consumerTask,
-            accumulator: accumulator,
-            startedAt: ContinuousClock.now,
-            yielded: counter,
-            collector: collector,
-            language: language
-        )
-        Log.speech.info("Recording started")
+        return ModernRecognizer(analyzer: analyzer, input: continuation, consumer: consumerTask,
+                                converter: converter, format: targetFormat)
     }
 
     /// Stops capture, finalizes analyzer input, waits for the stabilized final
     /// transcript, and tears the session down. Returns the final text (possibly
     /// empty — callers decide what to do with that).
-    func stopRecordingAndCollect() async -> String {
+    /// `layout`: whether clean-up may add lists and paragraphs (`AppStyle`).
+    func stopRecordingAndCollect(layout: Bool = true) async -> String {
         let mode = whisperSession?.language ?? activeSession?.language ?? language
-        return await finish(await collectScript(), mode: mode)
+        return await finish(await collectScript(), mode: mode, layout: layout)
     }
 
     /// The transcript in the script it was spoken in (Bangla stays Bangla
@@ -717,17 +853,23 @@ actor SpeechEngine {
     private func collectScript() async -> String {
         if let session = whisperSession { return await stopWhisperRecording(session) }
         guard let session = activeSession else { return "" }
-        guard let collector = session.collector else { return await finishApple(session).text }
+        guard let collector = session.collector else {
+            let text = await finishApple(session).text
+            if let archive = session.archive { lastRecording = archive.drain() }
+            return text
+        }
 
         // Bangla modes: Whisper starts on the recording while Apple finalizes.
         // Apple is done first; when it is sure the speech was English its text
         // goes out without waiting for Whisper.
         session.capture.stop()
         let samples = collector.drain()
+        if keepRecordings { lastRecording = samples }
         let mode = session.language
         let cue = cueRanges(in: session.capture)
         cues = []
-        let whisperTask = Task { await self.transcribeWhisper(samples, mode: mode, ignoring: cue) }
+        let chunker = session.chunker
+        let whisperTask = Task { await self.transcribeWhisper(samples, chunker: chunker, mode: mode, ignoring: cue) }
         return await pick(english: await finishApple(session), whisper: whisperTask, samples: samples, mode: mode)
     }
 
@@ -743,6 +885,40 @@ actor SpeechEngine {
             FileHandle.standardError.write(Data("WORDS\tmean=\(english.confidence.map { String(format: "%.3f", $0) } ?? "-")\tunheard=\(String(format: "%.2f", unheard))\t\(words)\n".utf8))
         }
         #endif
+        // Automatic mode: the Bangla model writes English speech in Bangla
+        // script too, so "Whisper heard Bangla" can't tell the languages
+        // apart. Apple's own certainty does: on English clips its mean word
+        // confidence was 0.76–0.97 with ≥ 82% of words confident; on Bangla
+        // and mixed clips 0.19–0.39 and ≤ 33%, or with speech it wrote no
+        // word for.
+        if mode == .auto {
+            let unheard = Self.unheardSpeechSeconds(samples, spans: english.spans)
+            if Self.autoIsEnglish(english, unheard: unheard) {
+                whisper.cancel()
+                Log.speech.info("Auto: English (Apple sure, unheard \(unheard, privacy: .public) s)")
+                return english.text
+            }
+            if let confidence = english.confidence, confidence >= Self.shortEnglishConfidence,
+               await Self.isShortEnglish(english.text) {
+                whisper.cancel()
+                Log.speech.info("Auto: short English reply")
+                return english.text
+            }
+            let heard = await whisper.value
+            // Short replies ("Got it" at 0.61) are where Apple's confidence
+            // says least. The Bangla model writes English speech as English
+            // sounds in Bangla script ("গ্যারেট"); read back in Latin letters,
+            // that sounds like Apple's words when the speech was English.
+            if english.words.count <= 4, (english.confidence ?? 0) >= 0.45,
+               await Self.allRealEnglish(english.text),
+               EnglishSpelling.similarity(EnglishSpelling.key(BanglaRomanizer.apply(to: heard)),
+                                          EnglishSpelling.key(english.text)) >= 0.5 {
+                Log.speech.info("Auto: short English (sounds like the Bangla model's text)")
+                return english.text
+            }
+            Log.speech.info("Auto: Bangla model (Apple confidence \(english.confidence ?? -1, privacy: .public))")
+            return route(heard: heard, english: english, mode: mode)
+        }
         if let confidence = english.confidence, confidence >= Self.englishConfidence, !english.text.isEmpty {
             // Apple is sure — about the words it understood. Bangla inside an
             // English sentence it silently drops ("I will send the report
@@ -783,6 +959,13 @@ actor SpeechEngine {
         }
         Log.speech.info("Routed to Whisper (Apple confidence \(english.confidence ?? -1, privacy: .public), \(english.words.count, privacy: .public) words)")
         return route(heard: await whisper.value, english: english, mode: mode)
+    }
+
+    /// Automatic mode's English test (see `pick`).
+    static func autoIsEnglish(_ e: AppleTranscript, unheard: Double) -> Bool {
+        guard let mean = e.confidence, !e.text.isEmpty, !e.words.isEmpty else { return false }
+        let sure = Double(e.words.filter { $0.confidence >= 0.5 }.count) / Double(e.words.count)
+        return mean >= 0.70 && sure >= 0.75 && unheard < unheardSpeech
     }
 
     /// A word Apple is less sure of than this, before the sentence's last
@@ -882,6 +1065,20 @@ actor SpeechEngine {
 
     /// 1–3 words, every one a real English word and none a Bangla lookalike.
     @MainActor
+    /// Every word a real English word and none a Bangla look-alike ("bolo").
+    static func allRealEnglish(_ text: String) -> Bool {
+        let words = text.split(whereSeparator: \.isWhitespace)
+            .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
+            .filter { !$0.isEmpty }
+        guard !words.isEmpty else { return false }
+        let checker = NSSpellChecker.shared
+        return words.allSatisfy { word in
+            !banglaLookalikes.contains(word) && word.unicodeScalars.allSatisfy { $0.isASCII }
+                && checker.checkSpelling(of: word, startingAt: 0, language: "en", wrap: false,
+                                         inSpellDocumentWithTag: 0, wordCount: nil).location == NSNotFound
+        }
+    }
+
     static func isShortEnglish(_ text: String) -> Bool {
         let words = text.split(whereSeparator: \.isWhitespace)
             .map { $0.trimmingCharacters(in: .punctuationCharacters).lowercased() }
@@ -918,6 +1115,11 @@ actor SpeechEngine {
     }
 
     private func routeChoice(heard: String, english: AppleTranscript, mode: SpeechLanguage) -> String {
+        // Automatic mode decided in `pick`; the Bangla model's text stands,
+        // even empty (a "হ্যাঁ" Apple heard as "And." at 0.11 stays out). It
+        // writes English words in Bangla script by design (like Gemini), so
+        // re-spelling with Apple's words would duplicate them.
+        if mode == .auto { return heard }
         let hasBangla = heard.unicodeScalars.contains { (0x0980...0x09FF).contains($0.value) }
         if !hasBangla, !english.text.isEmpty { return english.text }
         return EnglishSpelling.apply(to: heard, apple: english.words, realEnglish: english.realEnglish)
@@ -931,11 +1133,20 @@ actor SpeechEngine {
     /// Last steps on the spoken-script transcript: fillers out, then the
     /// clean-up model (which works best on Bangla script, before
     /// romanization, and never sees Banglish), then Banglish romanization.
-    private func finish(_ script: String, mode: SpeechLanguage) async -> String {
+    /// Spoken padding ("আচ্ছা শোনো, তোমাকে একটা কথা বলি…") goes before clean-up
+    /// (Settings → Clean-up). On by default.
+    private var dropPadding = true
+
+    func setDropPadding(_ enabled: Bool) { dropPadding = enabled }
+
+    private func finish(_ script: String, mode: SpeechLanguage, layout: Bool = true,
+                        budget: Duration? = nil) async -> String {
         var text = script
+        if dropPadding, !text.isEmpty { text = PaddingFilter.apply(to: FillerFilter.apply(to: text)) }
         if let cleaner, !text.isEmpty {
-            text = await cleaner.clean(FillerFilter.apply(to: text))
+            text = await cleaner.clean(FillerFilter.apply(to: text), layout: layout, budget: budget)
         }
+        text = PunctuationTidy.apply(to: text)
         return mode == .banglish ? BanglaRomanizer.apply(to: text) : text
     }
 
@@ -952,8 +1163,8 @@ actor SpeechEngine {
         // 1) Stop microphone capture immediately.
         session.capture.stop()
 
-        // 2) Tell the stream no more audio is coming.
-        session.inputContinuation.finish()
+        // 2) Tell the recognizer no more audio is coming.
+        session.recognizer.endAudio()
         Log.speech.info("Audio buffers delivered to analyzer: \(session.yielded.count, privacy: .public)")
 
         // A release that lands before the microphone's first buffer (a quick
@@ -967,47 +1178,9 @@ actor SpeechEngine {
             return AppleTranscript()
         }
 
-        // 3) Ask the analyzer to finalize everything received so far. Bounded
-        //    by a timeout so a wedged pipeline can never hang the app.
-        let finalizeTask = Task { try await session.analyzer.finalizeAndFinishThroughEndOfInput() }
-        // awaitCompletion returns TRUE when the task finished in time — do not
-        // read it as "timed out", or every successful finalization gets torn
-        // down by cancelAndFinishNow() and the final results are discarded.
-        let finalizedInTime = await Self.awaitCompletion(of: finalizeTask, within: finalizeBudget)
-        if !finalizedInTime {
-            Log.speech.warning("Finalization timed out — cancelling analysis")
-            finalizeTask.cancel()
-
-            // Apple's emergency cancellation is normally immediate, but keep
-            // it behind its own watchdog too. A framework operation that is
-            // already wedged must not be able to strand the HUD a second time
-            // through the recovery path.
-            let cancellationTask = Task { await session.analyzer.cancelAndFinishNow() }
-            let cancelledInTime = await Self.awaitCompletion(of: cancellationTask, within: .seconds(2))
-            if !cancelledInTime {
-                Log.speech.error("Speech cancellation timed out — abandoning analyzer")
-                cancellationTask.cancel()
-            }
-        } else {
-            Log.speech.info("Speech finalization completed")
-        }
-
-        // 4) Drain remaining results only after a successful finalization. If
-        // finalization itself timed out, cancellation cannot yield a reliable
-        // final result and another full drain deadline would just keep the dead
-        // HUD visible longer.
-        if finalizedInTime {
-            let drainedInTime = await Self.awaitCompletion(of: session.consumerTask, within: drainBudget)
-            if !drainedInTime {
-                session.consumerTask.cancel()
-                // Do not immediately await the cancelled task here: an
-                // AsyncSequence supplied by the framework may fail to observe
-                // cancellation, which would undo the timeout above.
-                Log.speech.warning("Results drain timed out — abandoning consumer")
-            }
-        } else {
-            session.consumerTask.cancel()
-        }
+        // 3–4) Finalize and collect the last results, each step behind a
+        //      watchdog so a wedged framework can never hang the app.
+        await session.recognizer.finish(finalizeWithin: finalizeBudget, drainWithin: drainBudget)
 
         let text = session.accumulator.finalText()
         activeSession = nil
@@ -1021,26 +1194,15 @@ actor SpeechEngine {
     func cancelSession() async {
         if let session = whisperSession {
             session.capture.stop()
+            session.chunker?.cancel()
             whisperSession = nil
             Log.speech.info("Session cancelled")
             return
         }
         guard let session = activeSession else { return }
         session.capture.stop()
-        session.inputContinuation.finish()
-
-        let cancellationTask = Task { await session.analyzer.cancelAndFinishNow() }
-        let cancelledInTime = await Self.awaitCompletion(of: cancellationTask, within: .seconds(2))
-        if !cancelledInTime {
-            Log.speech.error("Speech cancellation timed out — abandoning analyzer")
-            cancellationTask.cancel()
-        }
-
-        session.consumerTask.cancel()
-        let consumerStopped = await Self.awaitCompletion(of: session.consumerTask, within: .seconds(1))
-        if !consumerStopped {
-            Log.speech.warning("Cancelled results consumer did not stop in time")
-        }
+        session.chunker?.cancel()
+        await session.recognizer.cancel()
         activeSession = nil
         Log.speech.info("Session cancelled")
     }
@@ -1063,7 +1225,8 @@ actor SpeechEngine {
                   let channel = output.floatChannelData?[0] else { return }
             collector.append(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
         }
-        whisperSession = WhisperSession(capture: capture, collector: collector, language: language)
+        whisperSession = WhisperSession(capture: capture, collector: collector, language: language,
+                                        chunker: makeChunker(for: collector, mode: language))
         Log.speech.info("Recording started")
     }
 
@@ -1128,8 +1291,34 @@ actor SpeechEngine {
         whisperSession = nil
         let cue = cueRanges(in: session.capture)
         cues = []
-        let heard = await transcribeWhisper(session.collector.drain(), mode: session.language, ignoring: cue)
+        let samples = session.collector.drain()
+        if keepRecordings { lastRecording = samples }
+        let heard = await transcribeWhisper(samples, chunker: session.chunker,
+                                            mode: session.language, ignoring: cue)
         return route(heard: heard, english: AppleTranscript(), mode: session.language)
+    }
+
+    /// The chunked path: the pieces Whisper already wrote while the user
+    /// talked, plus the stretch after the last cut. No cut made (a short
+    /// dictation, or no pause yet) → exactly the one-shot path.
+    private func transcribeWhisper(_ samples: [Float], chunker: WhisperChunker?, mode: SpeechLanguage,
+                                   ignoring cue: [Range<Int>]) async -> String {
+        guard let chunker else { return await transcribeWhisper(samples, mode: mode, ignoring: cue) }
+        return await withTaskCancellationHandler {
+            let (parts, committed) = await chunker.finish()
+            guard committed > 0, committed < samples.count else {
+                return await transcribeWhisper(samples, mode: mode, ignoring: cue)
+            }
+            Log.speech.info("Whisper wrote \(parts.count, privacy: .public) piece(s) while recording; decoding the last \(samples.count - committed, privacy: .public) samples")
+            let shifted = cue.compactMap { range -> Range<Int>? in
+                let lower = range.lowerBound - committed, upper = range.upperBound - committed
+                return upper > 0 ? max(0, lower)..<upper : nil
+            }
+            let last = await transcribeWhisper(Array(samples[committed...]), mode: mode, ignoring: shifted)
+            return (parts + [last]).filter { !$0.isEmpty }.joined(separator: " ")
+        } onCancel: {
+            chunker.cancel()
+        }
     }
 
     /// Whisper's raw transcript of one recording, or "" for silence.
@@ -1140,7 +1329,21 @@ actor SpeechEngine {
             Log.speech.info("Too short or silent — nothing to transcribe")
             return ""
         }
-        let heard = await whisperEngine(for: mode).transcribe(samples)
+        // These fine-tunes were trained on short clips: past ~30 s in one
+        // decode they lose the thread and loop ("ঠাক্র ঠাক্র ঠাক করার…"),
+        // dropping the rest. Longer audio goes in pieces cut at pauses.
+        let engine = whisperEngine(for: mode)
+        var parts: [String] = []
+        var policy = WhisperChunker.policy
+        if policy.max == WhisperChunker.maxPiece { policy.max = engine.maxPieceSeconds }
+        for piece in WhisperChunker.pieces(of: samples, policy: policy) {
+            if Task.isCancelled { return "" }
+            let slice = Array(samples[piece])
+            guard Self.audibleSeconds(slice) >= 0.3 else { continue }
+            let text = await engine.transcribe(slice)
+            if !text.isEmpty { parts.append(text) }
+        }
+        let heard = parts.joined(separator: " ")
         Log.speech.info("Whisper transcript collected (\(heard.isEmpty ? "empty" : "non-empty", privacy: .public))")
         return heard
     }
@@ -1167,6 +1370,7 @@ actor SpeechEngine {
     }
 
     /// Drives one results sequence into the accumulator until the stream ends.
+    @available(macOS 26, *)
     private func drain<S: AsyncSequence>(
         _ sequence: S,
         into accumulator: TranscriptAccumulator
@@ -1203,7 +1407,7 @@ actor SpeechEngine {
     /// Awaits a task with a deadline. Returns true when the task finished in
     /// time, false on timeout (the task stays runnable; caller decides whether
     /// to cancel it).
-    private static func awaitCompletion<F: Error>(
+    fileprivate static func awaitCompletion<F: Error>(
         of task: Task<Void, F>,
         within duration: Duration
     ) async -> Bool {
@@ -1371,6 +1575,161 @@ final class MicCapture: @unchecked Sendable {
     }
 }
 
+// MARK: - Apple recognizers
+
+/// The English recognizer behind one recording. macOS 26 has SpeechAnalyzer
+/// (streaming, word confidence); macOS 14–15 fall back to SFSpeechRecognizer,
+/// held to on-device recognition. Either way no extra model is loaded: both
+/// are part of macOS.
+protocol AppleRecognizer: AnyObject, Sendable {
+    /// Realtime audio thread: keep it cheap. True when the buffer was taken.
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool
+    /// No more audio is coming.
+    func endAudio()
+    /// Waits for the final results, each step within its budget. Results
+    /// land in the session's accumulator.
+    func finish(finalizeWithin: Duration, drainWithin: Duration) async
+    /// Stops at once; results so far are discarded.
+    func cancel() async
+}
+
+@available(macOS 26, *)
+final class ModernRecognizer: AppleRecognizer, @unchecked Sendable {
+    private let analyzer: SpeechAnalyzer
+    private let input: AsyncStream<AnalyzerInput>.Continuation
+    private let consumer: Task<Void, Never>
+    private let converter: AVAudioConverter?
+    private let format: AVAudioFormat
+
+    init(analyzer: SpeechAnalyzer, input: AsyncStream<AnalyzerInput>.Continuation, consumer: Task<Void, Never>,
+         converter: AVAudioConverter?, format: AVAudioFormat) {
+        self.analyzer = analyzer
+        self.input = input
+        self.consumer = consumer
+        self.converter = converter
+        self.format = format
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        guard let output = SpeechEngine.converted(buffer, with: converter, to: format) else { return false }
+        input.yield(AnalyzerInput(buffer: output))
+        return true
+    }
+
+    func endAudio() { input.finish() }
+
+    func finish(finalizeWithin finalizeBudget: Duration, drainWithin drainBudget: Duration) async {
+        let analyzer = analyzer
+        // Ask the analyzer to finalize everything received so far.
+        let finalizeTask = Task { try await analyzer.finalizeAndFinishThroughEndOfInput() }
+        // awaitCompletion returns TRUE when the task finished in time — do not
+        // read it as "timed out", or every successful finalization gets torn
+        // down by cancelAndFinishNow() and the final results are discarded.
+        let finalizedInTime = await SpeechEngine.awaitCompletion(of: finalizeTask, within: finalizeBudget)
+        if !finalizedInTime {
+            Log.speech.warning("Finalization timed out — cancelling analysis")
+            finalizeTask.cancel()
+            // Apple's emergency cancellation is normally immediate, but keep
+            // it behind its own watchdog too. A framework operation that is
+            // already wedged must not be able to strand the HUD a second time
+            // through the recovery path.
+            let cancellationTask = Task { await analyzer.cancelAndFinishNow() }
+            if !(await SpeechEngine.awaitCompletion(of: cancellationTask, within: .seconds(2))) {
+                Log.speech.error("Speech cancellation timed out — abandoning analyzer")
+                cancellationTask.cancel()
+            }
+            // Cancellation cannot yield a reliable final result, and another
+            // full drain deadline would just keep the dead HUD visible longer.
+            consumer.cancel()
+            return
+        }
+        Log.speech.info("Speech finalization completed")
+
+        // Drain the remaining results.
+        if !(await SpeechEngine.awaitCompletion(of: consumer, within: drainBudget)) {
+            consumer.cancel()
+            // Do not immediately await the cancelled task here: an
+            // AsyncSequence supplied by the framework may fail to observe
+            // cancellation, which would undo the timeout above.
+            Log.speech.warning("Results drain timed out — abandoning consumer")
+        }
+    }
+
+    func cancel() async {
+        input.finish()
+        let analyzer = analyzer
+        let cancellationTask = Task { await analyzer.cancelAndFinishNow() }
+        if !(await SpeechEngine.awaitCompletion(of: cancellationTask, within: .seconds(2))) {
+            Log.speech.error("Speech cancellation timed out — abandoning analyzer")
+            cancellationTask.cancel()
+        }
+        consumer.cancel()
+        if !(await SpeechEngine.awaitCompletion(of: consumer, within: .seconds(1))) {
+            Log.speech.warning("Cancelled results consumer did not stop in time")
+        }
+    }
+}
+
+/// macOS 14–15. Final results only: SFSpeechRecognizer revises its whole
+/// transcript as it goes, and only the final one is typed.
+final class LegacyRecognizer: AppleRecognizer, @unchecked Sendable {
+    private let request = SFSpeechAudioBufferRecognitionRequest()
+    private var task: SFSpeechRecognitionTask?
+    private let done = CompletionRace()
+
+    init(recognizer: SFSpeechRecognizer, bias: [String], accumulator: TranscriptAccumulator) {
+        request.requiresOnDeviceRecognition = true   // never Apple's servers
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+        request.taskHint = .dictation
+        request.contextualStrings = bias
+        let done = done
+        task = recognizer.recognitionTask(with: request) { result, error in
+            if let result {
+                let text = result.bestTranscription.formattedString
+                guard result.isFinal else {
+                    accumulator.append(text, isFinal: false)
+                    return
+                }
+                let segments = result.bestTranscription.segments
+                let letters = segments.reduce(0) { $0 + $1.substring.count }
+                let confidence = segments.reduce(0.0) { $0 + Double($1.confidence) * Double($1.substring.count) }
+                accumulator.append(text, isFinal: true,
+                                   confidence: (confidence, letters),
+                                   words: segments.map { AppleWord(text: $0.substring, confidence: Double($0.confidence)) },
+                                   spans: segments.map { AppleSpan(time: $0.timestamp...($0.timestamp + $0.duration), words: 1) })
+            }
+            // Silence ends with "no speech detected", which is just an empty result.
+            if error != nil || result?.isFinal == true {
+                Task { await done.resolve(with: true) }
+            }
+        }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) -> Bool {
+        request.append(buffer)
+        return true
+    }
+
+    func endAudio() { request.endAudio() }
+
+    func finish(finalizeWithin finalizeBudget: Duration, drainWithin _: Duration) async {
+        let done = done
+        let waiter = Task { _ = await done.value() }
+        if !(await SpeechEngine.awaitCompletion(of: waiter, within: finalizeBudget)) {
+            Log.speech.warning("Recognition timed out — cancelling")
+            task?.cancel()
+            waiter.cancel()
+        }
+    }
+
+    func cancel() async {
+        request.endAudio()
+        task?.cancel()
+        await done.resolve(with: false)
+    }
+}
+
 /// Buffers yielded into the analyzer this session. Written only from the
 /// realtime tap (one thread) and read after the tap is removed.
 final class YieldCounter: @unchecked Sendable {
@@ -1393,6 +1752,178 @@ final class SampleCollector: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return samples
+    }
+
+    var count: Int { lock.withLock { samples.count } }
+
+    /// A copy of part of the recording so far (the chunker's look at it).
+    func slice(from start: Int) -> [Float] {
+        lock.withLock { start < samples.count ? Array(samples[start...]) : [] }
+    }
+}
+
+/// Long Bangla dictations: while the user keeps talking, Whisper starts on
+/// what was said before each pause, so letting go only waits for the last
+/// stretch instead of the whole thing (a 40 s dictation used to wait for a
+/// 40 s decode). Same model and memory — it just starts sooner. Nothing is
+/// cut before `minChunk` seconds, so short dictations decode exactly as
+/// before, and only ever at a pause, so no word is split.
+final class WhisperChunker: @unchecked Sendable {
+    /// ponytail: seconds of audio before a cut is considered. Shorter pieces
+    /// give Whisper less context and cost accuracy.
+    static let minChunk = 10.0
+    /// Quiet this long, between words, is where a cut goes.
+    static let pause = 0.4
+
+    private let engine: any BanglaRecognizer
+    private let collector: SampleCollector
+    private let lock = NSLock()
+    private var parts: [String] = []
+    private var committed = 0
+    private var stopping = false
+    private var loop: Task<Void, Never>?
+
+    init(engine: any BanglaRecognizer, collector: SampleCollector) {
+        self.engine = engine
+        self.collector = collector
+        loop = Task.detached(priority: .utility) { [weak self] in
+            while true {
+                try? await Task.sleep(for: .milliseconds(500))
+                guard let self, !Task.isCancelled, !self.lock.withLock({ self.stopping }) else { return }
+                await self.cutAtPause()
+            }
+        }
+    }
+
+    /// Recording over: lets a piece in progress finish, starts no new one.
+    func finish() async -> (parts: [String], committed: Int) {
+        lock.withLock { stopping = true }
+        await loop?.value
+        return lock.withLock { (parts, committed) }
+    }
+
+    /// Dictation discarded: stop now, including a piece mid-decode.
+    func cancel() {
+        lock.withLock { stopping = true }
+        loop?.cancel()
+    }
+
+    private func cutAtPause() async {
+        let start = lock.withLock { committed }
+        let rate = WhisperEngine.sampleRate
+        guard Double(collector.count - start) / rate >= Self.minChunk else { return }
+        let pending = collector.slice(from: start)
+        guard let cut = Self.lastPause(in: pending, notBefore: Int(Self.minChunk * rate)) else { return }
+        let piece = Array(pending[..<cut])
+        // A long silent hold must not become Whisper's invented "Thank you".
+        let audible = SpeechEngine.audibleSeconds(piece) >= 0.3
+        let text = audible ? await engine.transcribe(piece) : ""
+        guard !Task.isCancelled else { return }
+        lock.withLock {
+            if !text.isEmpty { parts.append(text) }
+            committed = start + cut
+        }
+        Log.speech.info("Whisper piece \(String(format: "%.1f", Double(cut) / rate), privacy: .public) s decoded while recording")
+    }
+
+    /// Longest piece one decode gets; the models were trained on ≤ 30 s.
+    static let maxPiece = 25.0
+
+    /// Ranges covering `samples`, each at most `maxPiece` seconds, cut at the
+    /// latest pause after 8 s (or, with no pause, the quietest moment after
+    /// 15 s). Audio that fits in one piece stays one piece.
+    /// How the live path cuts, for transcription. Debug builds read
+    /// UFLOW_PIECE="min,max,first|last" for piece-length experiments.
+    static var policy: (min: Double, max: Double, first: Bool) {
+        #if DEBUG
+        if let spec = ProcessInfo.processInfo.environment["UFLOW_PIECE"]?.split(separator: ","), spec.count == 3 {
+            return (Double(spec[0]) ?? 8, Double(spec[1]) ?? maxPiece, spec[2] == "first")
+        }
+        #endif
+        return (8, maxPiece, false)
+    }
+
+    static func pieces(of samples: [Float], sampleRate: Double = WhisperEngine.sampleRate,
+                       policy: (min: Double, max: Double, first: Bool) = (8, maxPiece, false)) -> [Range<Int>] {
+        let (minSeconds, maxSeconds, first) = policy
+        let limit = Int(maxSeconds * sampleRate)
+        var out: [Range<Int>] = []
+        var start = 0
+        while samples.count - start > limit {
+            let window = Array(samples[start..<start + limit])
+            let cut = (first ? firstPause(in: window, notBefore: Int(minSeconds * sampleRate), sampleRate: sampleRate)
+                             : lastPause(in: window, notBefore: Int(minSeconds * sampleRate), sampleRate: sampleRate))
+                ?? quietest(in: window, from: Int(min(15, maxSeconds * 0.6) * sampleRate), sampleRate: sampleRate)
+            out.append(start..<start + cut)
+            start += cut
+        }
+        out.append(start..<samples.count)
+        return out
+    }
+
+    /// The middle of the earliest pause at or after `notBefore`.
+    static func firstPause(in samples: [Float], notBefore: Int, sampleRate: Double = WhisperEngine.sampleRate) -> Int? {
+        let window = Int(sampleRate * 0.02)
+        guard window > 0, samples.count > notBefore + window else { return nil }
+        let rms: [Float] = stride(from: 0, to: samples.count - window + 1, by: window).map { start in
+            let chunk = samples[start..<start + window]
+            return (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+        }
+        let loud = rms.sorted()[rms.count * 3 / 4]
+        let quiet = max(0.0036, loud * 0.12)
+        let needed = Int(Self.pause / 0.02)
+        var run = 0
+        for i in (notBefore / window)..<rms.count {
+            if rms[i] < quiet {
+                run += 1
+            } else {
+                if run >= needed { return (i - run / 2) * window }
+                run = 0
+            }
+        }
+        return run >= needed ? (rms.count - run / 2) * window : nil
+    }
+
+    /// The middle of the quietest 20 ms slice at or after `from`.
+    static func quietest(in samples: [Float], from: Int, sampleRate: Double) -> Int {
+        let window = max(1, Int(sampleRate * 0.02))
+        var best = samples.count, bestRMS = Float.infinity
+        for start in stride(from: from, to: samples.count - window, by: window) {
+            let chunk = samples[start..<start + window]
+            let rms = (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+            if rms < bestRMS { bestRMS = rms; best = start + window / 2 }
+        }
+        return best
+    }
+
+    /// The middle of the latest pause at or after `notBefore` (sample index),
+    /// nil when there is none. A pause is `pause` seconds of 20 ms slices
+    /// much quieter than the speech around them — relative, so a noisy room
+    /// still has pauses.
+    static func lastPause(in samples: [Float], notBefore: Int, sampleRate: Double = WhisperEngine.sampleRate) -> Int? {
+        let window = Int(sampleRate * 0.02)
+        guard window > 0, samples.count > notBefore + window else { return nil }
+        let rms: [Float] = stride(from: 0, to: samples.count - window + 1, by: window).map { start in
+            let chunk = samples[start..<start + window]
+            return (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+        }
+        let loud = rms.sorted()[rms.count * 3 / 4]
+        let quiet = max(0.0036, loud * 0.12)
+        let needed = Int(Self.pause / 0.02)
+        var run = 0
+        for i in stride(from: rms.count - 1, through: 0, by: -1) {
+            if rms[i] < quiet {
+                run += 1
+                // The run's earlier end reached: a full pause, far enough in.
+                if run >= needed, (i + run / 2) * window >= notBefore, i == 0 || rms[i - 1] >= quiet {
+                    return (i + run / 2) * window
+                }
+            } else {
+                if run >= needed, (i + 1 + run / 2) * window >= notBefore { return (i + 1 + run / 2) * window }
+                run = 0
+            }
+        }
+        return nil
     }
 }
 
@@ -1440,15 +1971,32 @@ extension SpeechEngine {
     }
 }
 
-#if DEBUG
-// MARK: - File test hook
+// MARK: - Audio files (voice notes)
 
 extension SpeechEngine {
-    /// Runs a recording through the same models, routing and romanizing as a
-    /// live dictation; only the microphone is replaced by the file. Backs
-    /// `--transcribe` (debug builds only).
+    /// Longest file accepted: a voice note, not a meeting. Whisper on a
+    /// 10-minute file already takes a while on a base M1.
+    static let maxFileSeconds: Double = 15 * 60
+    /// Nobody is waiting at a cursor for a voice note: clean-up may take its time.
+    static let fileCleanupBudget: Duration = .seconds(45)
+
+    /// Runs a saved recording (a WhatsApp or Telegram voice note, a Voice
+    /// Memo, any audio file macOS can read) through the same models,
+    /// routing, clean-up and romanizing as a live dictation; only the
+    /// microphone is replaced by the file. Also backs `--transcribe`.
     func transcribe(file url: URL) async throws -> String {
-        let file = try AVAudioFile(forReading: url)
+        guard !isSessionActive else { throw SpeechEngineError.sessionAlreadyActive }
+        guard isPrepared else { throw SpeechEngineError.notPrepared }
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            throw SpeechEngineError.unreadableFile(url.lastPathComponent)
+        }
+        let seconds = Double(file.length) / file.processingFormat.sampleRate
+        guard seconds <= Self.maxFileSeconds else {
+            throw SpeechEngineError.fileTooLong(Int(Self.maxFileSeconds / 60))
+        }
         guard let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
                                        channels: 1, interleaved: false) else { return "" }
@@ -1459,16 +2007,17 @@ extension SpeechEngine {
             buffer.floatChannelData.map { Array(UnsafeBufferPointer(start: $0[0], count: Int(buffer.frameLength))) }
         } ?? []
 
-        guard language.usesWhisper else { return await finish(try await appleTranscript(of: url).text, mode: language) }
+        guard language.usesWhisper else { return await finish(try await appleTranscript(of: url).text, mode: language, budget: Self.fileCleanupBudget) }
         let mode = language
         let whisperTask = Task { await self.transcribeWhisper(samples, mode: mode) }
         guard mode.usesEnglishCompanion, resolvedLocale != nil else {
-            return await finish(route(heard: await whisperTask.value, english: AppleTranscript(), mode: mode), mode: mode)
+            return await finish(route(heard: await whisperTask.value, english: AppleTranscript(), mode: mode), mode: mode, budget: Self.fileCleanupBudget)
         }
-        return await finish(await pick(english: try await appleTranscript(of: url), whisper: whisperTask, samples: samples, mode: mode), mode: mode)
+        return await finish(await pick(english: try await appleTranscript(of: url), whisper: whisperTask, samples: samples, mode: mode), mode: mode, budget: Self.fileCleanupBudget)
     }
 
     private func appleTranscript(of url: URL) async throws -> AppleTranscript {
+        guard #available(macOS 26, *), !Self.forceLegacySpeech else { return try await legacyTranscript(of: url) }
         let backend = try makeBackend()
         let accumulator = TranscriptAccumulator()
         let consumer = Task {
@@ -1483,6 +2032,59 @@ extension SpeechEngine {
         await consumer.value
         return AppleTranscript(text: accumulator.finalText(), confidence: accumulator.meanConfidence(),
                                words: accumulator.words(), spans: accumulator.spans())
+    }
+
+    /// The file fed through `LegacyRecognizer` in mic-sized buffers, exactly
+    /// as a live recording would be.
+    private func legacyTranscript(of url: URL) async throws -> AppleTranscript {
+        guard let legacy = legacyRecognizer else { throw SpeechEngineError.notPrepared }
+        let accumulator = TranscriptAccumulator()
+        let recognizer = LegacyRecognizer(recognizer: legacy, bias: biasTerms, accumulator: accumulator)
+        let file = try AVAudioFile(forReading: url)
+        while file.framePosition < file.length {
+            guard let chunk = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 4096) else { break }
+            try file.read(into: chunk)
+            _ = recognizer.append(chunk)
+        }
+        recognizer.endAudio()
+        await recognizer.finish(finalizeWithin: .seconds(30), drainWithin: .seconds(30))
+        return AppleTranscript(text: accumulator.finalText(), confidence: accumulator.meanConfidence(),
+                               words: accumulator.words(), spans: accumulator.spans())
+    }
+}
+
+#if DEBUG
+extension SpeechEngine {
+    /// `--chunk-sim <file>`: feeds a recording into a collector at real
+    /// speed, as the microphone would, with the chunker running, then
+    /// "releases" and reports how long the text took after the end —
+    /// chunked and one-shot — so the gain can be measured without a mic.
+    func simulateChunking(file url: URL) async throws -> (chunked: String, chunkedWait: Duration,
+                                                          oneShot: String, oneShotWait: Duration) {
+        let file = try AVAudioFile(forReading: url)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: WhisperEngine.sampleRate,
+                                       channels: 1, interleaved: false) else { throw SpeechEngineError.unreadableFile(url.lastPathComponent) }
+        try file.read(into: pcm)
+        let converter = pcm.format == mono ? nil : AVAudioConverter(from: pcm.format, to: mono)
+        let samples = Self.converted(pcm, with: converter, to: mono).flatMap { b in
+            b.floatChannelData.map { Array(UnsafeBufferPointer(start: $0[0], count: Int(b.frameLength))) }
+        } ?? []
+        let engine = whisperEngine(for: language)
+        engine.preload()
+        let collector = SampleCollector()
+        let chunker = WhisperChunker(engine: engine, collector: collector)
+        let step = Int(WhisperEngine.sampleRate / 10)
+        for start in stride(from: 0, to: samples.count, by: step) {
+            samples[start..<min(start + step, samples.count)].withUnsafeBufferPointer { collector.append($0) }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let released = ContinuousClock.now
+        let chunked = await transcribeWhisper(samples, chunker: chunker, mode: language, ignoring: [])
+        let chunkedWait = ContinuousClock.now - released
+        let again = ContinuousClock.now
+        let oneShot = await transcribeWhisper(samples, mode: language)
+        return (chunked, chunkedWait, oneShot, ContinuousClock.now - again)
     }
 }
 #endif

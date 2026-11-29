@@ -134,7 +134,10 @@ final class LocalLLM: @unchecked Sendable {
     /// Room for system prompt + few-shot examples + a dictation + its rewrite.
     /// Fixed so memory is bounded; a prompt that does not fit is refused.
     static let contextSize: UInt32 = 2048
-    private static let idleUnloadDelay: TimeInterval = 3 * 60
+    /// Freed sooner on Macs under 16 GB, where the memory matters more. The
+    /// weights are memory-mapped (reclaimable); what this frees is the ~0.4 GB
+    /// (E2B) to ~1 GB (12B) the model holds on top of them.
+    private static let idleUnloadDelay: TimeInterval = MemoryTier.isSmall ? 60 : 3 * 60
     /// `shouldSkip` stays true this long after a memory-pressure event.
     private static let pressureCooldown: TimeInterval = 60
 
