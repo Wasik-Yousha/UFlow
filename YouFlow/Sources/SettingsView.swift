@@ -93,6 +93,12 @@ struct SettingsView: View {
                 Text(app.settings.language.detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if app.settings.language == .banglaOnly {
+                    // Required by the model's licence (Indic Open Model License v1.0).
+                    Text("Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
                 if app.settings.language.usesWhisper {
                     Text(app.engineDetailText)
                         .font(.callout)

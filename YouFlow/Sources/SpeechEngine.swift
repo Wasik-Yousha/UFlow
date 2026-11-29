@@ -271,7 +271,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
         case .english: "Apple's streaming model. Fastest; English only."
         case .banglish: "English words stay English and Bangla is typed as Banglish, even in the same sentence (\"My name is Yusha mane amar nam iusha\"). One-time 539 MB download; text appears a moment after you let go."
         case .bangla: "English words stay English and Bangla is typed in Bangla script, even in the same sentence (\"My name is Yusha মানে আমার নাম ইউশা\"). One-time 539 MB download; text appears a moment after you let go."
-        case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). One-time 640 MB download; text appears a moment after you let go."
+        case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). Uses Indic-Transcribe-Flex, the most accurate Bangla model we measured: one-time 1.1 GB download (macOS 15 and later; 640 MB Whisper model on macOS 14). Text appears a moment after you let go."
         }
     }
 }
@@ -437,12 +437,27 @@ actor SpeechEngine {
     private let banglaWhisper = WhisperEngine(model: .bangla)
     private let banglishWhisper = WhisperEngine(model: .banglish)
     /// The Whisper model for the current mode.
-    private var whisper: WhisperEngine { whisperEngine(for: language) }
+    private var whisper: any BanglaRecognizer { whisperEngine(for: language) }
+
+    /// Bangla mode's model on macOS 15+: Indic-Transcribe-Flex (see FlexEngine
+    /// for why). Nil before macOS 15, where Bangla mode runs on Whisper.
+    /// Debug builds: UFLOW_WHISPER_BANGLA=1 keeps Whisper, for comparisons.
+    private lazy var flex: (any BanglaRecognizer)? = {
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["UFLOW_WHISPER_BANGLA"] != nil { return nil }
+        #endif
+        if #available(macOS 15, *) { return FlexEngine() }
+        return nil
+    }()
+    /// Flex could not be installed or loaded this launch: Whisper stands in.
+    private var flexFailed = false
     /// Bangla only: the Bangla model (best pure Bangla). Both "English +"
     /// modes: the code-switch model, the only one that keeps English words in
     /// English letters mid-sentence.
-    private func whisperEngine(for language: SpeechLanguage) -> WhisperEngine {
-        language == .banglaOnly ? banglaWhisper : banglishWhisper
+    private func whisperEngine(for language: SpeechLanguage) -> any BanglaRecognizer {
+        guard language == .banglaOnly else { return banglishWhisper }
+        if let flex, !flexFailed { return flex }
+        return banglaWhisper
     }
     private var whisperSession: WhisperSession?
 
@@ -496,7 +511,11 @@ actor SpeechEngine {
 
     /// The backend actually in use, for display.
     var activeBackendName: String {
-        if language.usesWhisper { return whisper.isReady ? "Whisper (on-device)" : "Not ready" }
+        if language.usesWhisper {
+            let engine = whisper
+            guard engine.isReady else { return "Not ready" }
+            return engine is WhisperEngine ? "Whisper (on-device)" : "Indic-Transcribe-Flex (on-device)"
+        }
         guard resolvedLocale != nil else { return "Not ready" }
         if legacyRecognizer != nil { return "Apple (on-device)" }
         return prefersDictationFallback ? "Dictation" : "Apple (streaming)"
@@ -510,8 +529,17 @@ actor SpeechEngine {
     /// - Parameter progressHandler: receives asset download progress (0…1).
     func prepare(progressHandler: (@Sendable (Double) -> Void)? = nil) async throws {
         if language.usesWhisper {
-            let requested = language, engine = whisper
-            try await engine.prepare(progress: progressHandler)
+            let requested = language
+            var engine = whisper
+            do {
+                try await engine.prepare(progress: progressHandler)
+            } catch where engine === flex && !flexFailed {
+                // A failed download or load must not leave Bangla mode dead.
+                Log.speech.error("Bangla model unavailable (\(error.localizedDescription, privacy: .public)) — using Whisper")
+                flexFailed = true
+                engine = banglaWhisper
+                try await engine.prepare(progress: progressHandler)
+            }
             // The user switched modes while this downloaded or loaded: that
             // model may not be needed now, and the newer prepare owns the rest.
             guard language == requested else {
@@ -1210,7 +1238,9 @@ actor SpeechEngine {
         // dropping the rest. Longer audio goes in pieces cut at pauses.
         let engine = whisperEngine(for: mode)
         var parts: [String] = []
-        for piece in WhisperChunker.pieces(of: samples, policy: WhisperChunker.policy) {
+        var policy = WhisperChunker.policy
+        if policy.max == WhisperChunker.maxPiece { policy.max = engine.maxPieceSeconds }
+        for piece in WhisperChunker.pieces(of: samples, policy: policy) {
             if Task.isCancelled { return "" }
             let slice = Array(samples[piece])
             guard Self.audibleSeconds(slice) >= 0.3 else { continue }
@@ -1649,7 +1679,7 @@ final class WhisperChunker: @unchecked Sendable {
     /// Quiet this long, between words, is where a cut goes.
     static let pause = 0.4
 
-    private let engine: WhisperEngine
+    private let engine: any BanglaRecognizer
     private let collector: SampleCollector
     private let lock = NSLock()
     private var parts: [String] = []
@@ -1657,7 +1687,7 @@ final class WhisperChunker: @unchecked Sendable {
     private var stopping = false
     private var loop: Task<Void, Never>?
 
-    init(engine: WhisperEngine, collector: SampleCollector) {
+    init(engine: any BanglaRecognizer, collector: SampleCollector) {
         self.engine = engine
         self.collector = collector
         loop = Task.detached(priority: .utility) { [weak self] in
