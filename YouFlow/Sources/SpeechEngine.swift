@@ -1210,7 +1210,7 @@ actor SpeechEngine {
         // dropping the rest. Longer audio goes in pieces cut at pauses.
         let engine = whisperEngine(for: mode)
         var parts: [String] = []
-        for piece in WhisperChunker.pieces(of: samples) {
+        for piece in WhisperChunker.pieces(of: samples, policy: WhisperChunker.policy) {
             if Task.isCancelled { return "" }
             let slice = Array(samples[piece])
             guard Self.audibleSeconds(slice) >= 0.3 else { continue }
@@ -1706,19 +1706,56 @@ final class WhisperChunker: @unchecked Sendable {
     /// Ranges covering `samples`, each at most `maxPiece` seconds, cut at the
     /// latest pause after 8 s (or, with no pause, the quietest moment after
     /// 15 s). Audio that fits in one piece stays one piece.
-    static func pieces(of samples: [Float], sampleRate: Double = WhisperEngine.sampleRate) -> [Range<Int>] {
-        let limit = Int(maxPiece * sampleRate)
+    /// How the live path cuts, for transcription. Debug builds read
+    /// UFLOW_PIECE="min,max,first|last" for piece-length experiments.
+    static var policy: (min: Double, max: Double, first: Bool) {
+        #if DEBUG
+        if let spec = ProcessInfo.processInfo.environment["UFLOW_PIECE"]?.split(separator: ","), spec.count == 3 {
+            return (Double(spec[0]) ?? 8, Double(spec[1]) ?? maxPiece, spec[2] == "first")
+        }
+        #endif
+        return (8, maxPiece, false)
+    }
+
+    static func pieces(of samples: [Float], sampleRate: Double = WhisperEngine.sampleRate,
+                       policy: (min: Double, max: Double, first: Bool) = (8, maxPiece, false)) -> [Range<Int>] {
+        let (minSeconds, maxSeconds, first) = policy
+        let limit = Int(maxSeconds * sampleRate)
         var out: [Range<Int>] = []
         var start = 0
         while samples.count - start > limit {
             let window = Array(samples[start..<start + limit])
-            let cut = lastPause(in: window, notBefore: Int(8 * sampleRate), sampleRate: sampleRate)
-                ?? quietest(in: window, from: Int(15 * sampleRate), sampleRate: sampleRate)
+            let cut = (first ? firstPause(in: window, notBefore: Int(minSeconds * sampleRate), sampleRate: sampleRate)
+                             : lastPause(in: window, notBefore: Int(minSeconds * sampleRate), sampleRate: sampleRate))
+                ?? quietest(in: window, from: Int(min(15, maxSeconds * 0.6) * sampleRate), sampleRate: sampleRate)
             out.append(start..<start + cut)
             start += cut
         }
         out.append(start..<samples.count)
         return out
+    }
+
+    /// The middle of the earliest pause at or after `notBefore`.
+    static func firstPause(in samples: [Float], notBefore: Int, sampleRate: Double = WhisperEngine.sampleRate) -> Int? {
+        let window = Int(sampleRate * 0.02)
+        guard window > 0, samples.count > notBefore + window else { return nil }
+        let rms: [Float] = stride(from: 0, to: samples.count - window + 1, by: window).map { start in
+            let chunk = samples[start..<start + window]
+            return (chunk.reduce(0) { $0 + $1 * $1 } / Float(window)).squareRoot()
+        }
+        let loud = rms.sorted()[rms.count * 3 / 4]
+        let quiet = max(0.0036, loud * 0.12)
+        let needed = Int(Self.pause / 0.02)
+        var run = 0
+        for i in (notBefore / window)..<rms.count {
+            if rms[i] < quiet {
+                run += 1
+            } else {
+                if run >= needed { return (i - run / 2) * window }
+                run = 0
+            }
+        }
+        return run >= needed ? (rms.count - run / 2) * window : nil
     }
 
     /// The middle of the quietest 20 ms slice at or after `from`.
