@@ -8,51 +8,10 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                Picker("Hold", selection: Binding(
-                    get: { app.settings.modifierKeyCode },
-                    set: { code in
-                        app.settings.modifierKeyCode = code
-                        // Drop a paired key the new modifier can't use (Shift + letter).
-                        if let key = app.settings.triggerKeyCode,
-                           !HotkeyManager.Trigger.chordKeys(for: code).contains(where: { $0.code == key }) {
-                            app.settings.triggerKeyCode = nil
-                        }
-                    }
-                )) {
-                    ForEach(HotkeyManager.Trigger.modifierKeys, id: \.code) { modifier in
-                        Text(modifier.name).tag(modifier.code)
-                    }
-                }
-
-                Picker("And press", selection: Binding(
-                    get: { app.settings.triggerKeyCode },
-                    set: { app.settings.triggerKeyCode = $0 }
-                )) {
-                    Text("Nothing — \(HotkeyManager.Trigger.modifierName(app.settings.modifierKeyCode)) alone").tag(Int?.none)
-                    ForEach(HotkeyManager.Trigger.chordKeys(for: app.settings.modifierKeyCode), id: \.code) { key in
-                        Text(key.name).tag(Optional(key.code))
-                    }
-                }
-
-                LabeledContent("Currently") {
-                    Text(app.hotkeyDescription)
-                        .foregroundStyle(Tok.C.accent)
-                        .monospacedDigit()
-                }
-
-                LabeledContent("Test") {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(app.hotkeyHeld ? Color.green : Color.secondary.opacity(0.3))
-                            .frame(width: 10, height: 10)
-                        Text(!app.hotkeyInstalled ? "Waiting for Input Monitoring permission"
-                             : app.hotkeyHeld ? "Detected" : "Press your hotkey")
-                            .foregroundStyle(app.hotkeyHeld ? Color.green : .secondary)
-                    }
-                }
+                LabeledContent("Shortcut") { HotkeyRecorder() }
 
                 Picker("Behavior", selection: Binding(
-                    get: { app.settings.hotkeyMode },
+                    get: { app.settings.effectiveHotkeyMode },
                     set: { app.settings.hotkeyMode = $0 }
                 )) {
                     ForEach(HotkeyMode.allCases, id: \.self) { mode in
@@ -60,21 +19,16 @@ struct SettingsView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .disabled(app.settings.triggerKeyCode == nil)
+                // Modifiers alone always hold: as a toggle every stray tap would record.
+                .disabled(app.settings.hotkey.key == nil)
             } header: {
                 Text("Hotkey")
             } footer: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(app.settings.effectiveHotkeyMode.detail + " Works in any app; the text is typed where you were.")
-                    Text("\(GlobalShortcut.Combo.pasteLast.symbol) pastes your last dictation again, if a paste didn't land.")
-                    if app.settings.triggerKeyCode == nil {
-                        Text("A modifier alone always holds — as a toggle it would fire on every incidental tap.")
-                        if app.settings.modifierKeyCode == kVK_Function {
-                            Text("A quick tap of Fn stays macOS's own (the emoji picker, by default); only a hold starts dictation.")
-                        }
-                    }
-                    if app.settings.modifierKeyCode == kVK_Function {
-                        Text("Most non-Apple keyboards have no Fn key. If the test light stays off, choose Right Option or Right Command.")
+                    Text(app.settings.effectiveHotkeyMode.detail
+                         + " \(GlobalShortcut.Combo.pasteLast.symbol) pastes the last dictation again.")
+                    if app.settings.hotkey == .default {
+                        Text("No Fn key on your keyboard? Click Change and press Right Option.")
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -107,7 +61,7 @@ struct SettingsView: View {
                         get: { app.settings.chunkWhileTalking },
                         set: { app.settings.chunkWhileTalking = $0 }
                     ))
-                    Text("After 10 seconds, Bangla is transcribed at each pause while you keep talking, so letting go only waits for the last few seconds. Same model, no extra memory; uses a little more battery while you talk.")
+                    Text("Bangla is transcribed at each pause, so letting go waits only for the last few seconds.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -144,10 +98,6 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
 
-                Text(app.settings.appearance.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
                 Toggle("Transport sounds", isOn: Binding(
                     get: { app.settings.soundEnabled },
                     set: { app.settings.soundEnabled = $0 }
@@ -167,7 +117,7 @@ struct SettingsView: View {
             } header: {
                 Text("Interface")
             } footer: {
-                Text("Appearance applies to the window and the floating recorder bar together. The update check asks GitHub once a day for the latest release number — it sends nothing about you or what you dictate — and shows \u{201C}Update Available\u{201D} in the menu bar when there is one.")
+                Text("The update check only asks GitHub for the latest version number.")
                     .foregroundStyle(.secondary)
             }
 
@@ -185,7 +135,7 @@ struct SettingsView: View {
                     get: { app.settings.learnFromCorrections },
                     set: { app.settings.learnFromCorrections = $0 }
                 ))
-                Text("When you fix a word UFlow misheard right after dictating — \u{201C}cloud code\u{201D} to \u{201C}Claude Code\u{201D} — it suggests a correction in the Dictionary tab for you to add or dismiss. To spot the fix it reads the text field once after pasting and again about 25 seconds later, or when you next dictate. Only the corrected word pairs are kept, never the text around them, and nothing leaves your Mac. Password fields are never read. Uses the Accessibility permission.")
+                Text("Fix a misheard word right after dictating and UFlow suggests it for your dictionary. Nothing leaves your Mac.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
 
@@ -193,7 +143,7 @@ struct SettingsView: View {
                     get: { app.settings.keepRecordings },
                     set: { app.settings.keepRecordings = $0 }
                 ))
-                Text("Saves each dictation's audio on this Mac, next to its text. When something comes out wrong, choose \u{201C}Correct text\u{2026}\u{201D} on it in Transcriptions: the recording and your correction become a test case, so accuracy is measured on your own voice. The newest \(Recordings.limit) are kept; deleting an entry deletes its recording. Never uploaded.")
+                Text("Keeps the newest \(Recordings.limit) recordings on this Mac so you can correct them in Transcriptions. Never uploaded.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 LabeledContent("Recordings") {
@@ -224,6 +174,48 @@ struct SettingsView: View {
     }
 }
 
+/// Settings → Hotkey: shows the shortcut; Change listens for the next
+/// combination pressed, through the same listener that runs dictation.
+private struct HotkeyRecorder: View {
+    @EnvironmentObject private var app: AppState
+    @State private var recording = false
+    @State private var message: String?
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 8) {
+                if recording {
+                    Text("Press your shortcut\u{2026}").foregroundStyle(Tok.C.accent)
+                    Button("Cancel") { app.cancelHotkeyRecording() }
+                } else {
+                    Text(app.hotkeyDescription).foregroundStyle(Tok.C.accent)
+                    Button("Change") { start() }
+                    if app.settings.hotkey != .default {
+                        Button("Reset") { app.settings.hotkey = .default; message = nil }
+                    }
+                }
+            }
+            if let message {
+                Text(message).font(.caption).foregroundStyle(.red).multilineTextAlignment(.trailing)
+            }
+        }
+        .onDisappear { if recording { app.cancelHotkeyRecording() } }
+    }
+
+    private func start() {
+        guard app.hotkeyInstalled else {
+            message = "Allow UFlow in System Settings → Privacy & Security → Input Monitoring first."
+            return
+        }
+        message = nil
+        recording = true
+        app.recordHotkey { result in
+            recording = false
+            if case .rejected(let reason) = result { message = reason }
+        }
+    }
+}
+
 /// Settings → Clean-up: the one model this Mac's memory suits, and its download.
 private struct CleanupSection: View {
     @EnvironmentObject private var app: AppState
@@ -243,7 +235,7 @@ private struct CleanupSection: View {
                 set: { app.settings.polishCleanup = $0 }
             ))
             .disabled(!cleanup.isReady)
-            Text("Cuts filler, padding and abandoned starts and keeps only your corrections (\u{201C}পাঁচটায় না না ছয়টায়\u{201D} → \u{201C}ছয়টায়\u{201D}), like Wispr or Gemini — but every word it keeps is exactly the word you said, in your own dialect, and it can never drop না/not, a number or a name. Off: only obvious slips are removed.")
+            Text("Also cuts filler and abandoned starts. Never drops না/not, a number or a name.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -251,7 +243,7 @@ private struct CleanupSection: View {
                 get: { app.settings.dropPadding },
                 set: { app.settings.dropPadding = $0 }
             ))
-            Text("\u{201C}আচ্ছা শোনো, তোমাকে একটা কথা বলি, সেটা হচ্ছে যে — কালকে আমাদের একটা event আছে\u{201D} is typed as \u{201C}কালকে আমাদের একটা event আছে\u{201D}. Also \u{201C}the thing is\u{201D}, \u{201C}let me tell you something\u{201D}. Only removes these phrases, never changes a word. Works without the clean-up model.")
+            Text("Leaves out \u{201C}আচ্ছা শোনো, তোমাকে একটা কথা বলি\u{201D}, \u{201C}the thing is\u{201D} and the like.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -259,7 +251,7 @@ private struct CleanupSection: View {
                 get: { app.settings.formatForApp },
                 set: { app.settings.formatForApp = $0 }
             ))
-            Text("In code editors and terminals: no lists or paragraphs, and no period after a one-liner. Terminals also get no line breaks, so a paste can't run a command. In chat apps a one-line message has no closing period. Mail, notes and everything else are unchanged. Your words are never changed.")
+            Text("Plain text in code editors and terminals; no closing period on one-line chat messages.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
@@ -316,11 +308,8 @@ private struct CleanupSection: View {
         } header: {
             Text("Clean-up")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Removes stutters, false starts and corrected slips (\u{201C}at five, no sorry, six\u{201D} → \u{201C}at six\u{201D}), adds punctuation, and turns spoken lists into numbered ones. It only ever deletes words it can prove were slips — anything else stays exactly as you said it.")
-                Text("Runs on your Mac. Picked for your \(cleanup.memoryText) of memory: 8 GB Macs get Gemma 4 E2B, 16 GB get E4B, and 18 GB and up can also choose 12B. Downloaded once from Hugging Face and checked; it loads while you talk and unloads when idle or when memory runs low.")
-            }
-            .foregroundStyle(.secondary)
+            Text("Removes stutters and corrected slips (\u{201C}at five, no sorry, six\u{201D} → \u{201C}at six\u{201D}) and adds punctuation. Runs on your Mac; model picked for its \(cleanup.memoryText) of memory.")
+                .foregroundStyle(.secondary)
         }
     }
 }

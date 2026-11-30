@@ -543,7 +543,7 @@ enum HotkeyMode: String, CaseIterable, Codable, Sendable {
     var detail: String {
         switch self {
         case .toggle: "Tap once to start, tap again to stop."
-        case .hold: "Hold the chord while speaking, release to stop."
+        case .hold: "Hold the shortcut while you talk; let go to stop."
         }
     }
 }
@@ -582,8 +582,9 @@ enum AppearancePreference: String, CaseIterable, Codable, Sendable {
 @MainActor
 final class AppSettings: ObservableObject {
     private enum Key {
-        static let modifier = "hotkey.modifierKeyCode"
-        static let trigger = "hotkey.triggerKeyCode"
+        static let modifier = "hotkey.modifierKeyCode"   // before 1.5.1: one modifier
+        static let trigger = "hotkey.triggerKeyCode"     // before 1.5.1: -1 = none
+        static let shortcut = "hotkey.shortcut"          // JSON HotkeyManager.Trigger
         static let mode = "hotkey.mode"
         static let backend = "engine.backend"
         static let language = "engine.language"
@@ -603,22 +604,16 @@ final class AppSettings: ObservableObject {
 
     private let defaults = UserDefaults.standard
 
-    /// Stored as `Self.noLetterSentinel` in defaults when nil, so "Fn alone"
-    /// shares the one Int-typed key rather than needing a second default to
-    /// distinguish "never configured" from "explicitly no letter".
-    private static let noLetterSentinel = -1
-
-    @Published var modifierKeyCode: Int { didSet { defaults.set(modifierKeyCode, forKey: Key.modifier) } }
-    @Published var triggerKeyCode: Int? {
-        didSet { defaults.set(triggerKeyCode ?? Self.noLetterSentinel, forKey: Key.trigger) }
+    /// The recorded push-to-talk shortcut.
+    @Published var hotkey: HotkeyManager.Trigger {
+        didSet { defaults.set(try? JSONEncoder().encode(hotkey), forKey: Key.shortcut) }
     }
     @Published var hotkeyMode: HotkeyMode { didSet { defaults.set(hotkeyMode.rawValue, forKey: Key.mode) } }
 
-    /// The mode actually used at trigger time. Fn held alone is forced to
-    /// hold-to-talk: a toggle would fire on every incidental tap of Fn (input
-    /// source switching, emoji panel muscle memory) since there's no second
-    /// key to disambiguate an intentional press.
-    var effectiveHotkeyMode: HotkeyMode { triggerKeyCode == nil ? .hold : hotkeyMode }
+    /// The mode actually used at trigger time. Modifiers alone are forced to
+    /// hold-to-talk: a toggle would fire on every incidental tap of Fn or
+    /// Option, since there's no other key to mark an intentional press.
+    var effectiveHotkeyMode: HotkeyMode { hotkey.key == nil ? .hold : hotkeyMode }
     @Published var backend: BackendPreference { didSet { defaults.set(backend.rawValue, forKey: Key.backend) } }
     @Published var language: SpeechLanguage { didSet { defaults.set(language.rawValue, forKey: Key.language) } }
     @Published var showMenuBarItem: Bool { didSet { defaults.set(showMenuBarItem, forKey: Key.menuBar) } }
@@ -692,10 +687,7 @@ final class AppSettings: ObservableObject {
     }
 
     init() {
-        modifierKeyCode = defaults.object(forKey: Key.modifier) as? Int ?? kVK_Function
-        // Default is Fn held alone — the fewest possible moving parts.
-        let storedTrigger = defaults.object(forKey: Key.trigger) as? Int ?? Self.noLetterSentinel
-        triggerKeyCode = storedTrigger == Self.noLetterSentinel ? nil : storedTrigger
+        hotkey = Self.storedHotkey(defaults)
         hotkeyMode = (defaults.string(forKey: Key.mode).flatMap(HotkeyMode.init(rawValue:))) ?? .hold
         backend = (defaults.string(forKey: Key.backend).flatMap(BackendPreference.init(rawValue:))) ?? .automatic
         language = (defaults.string(forKey: Key.language).flatMap(SpeechLanguage.init(rawValue:))) ?? .english
@@ -748,8 +740,18 @@ final class AppSettings: ObservableObject {
         app.appearance = appearance.nsAppearance
     }
 
-    var hotkeyTrigger: HotkeyManager.Trigger {
-        .init(modifierKeyCode: modifierKeyCode, triggerKeyCode: triggerKeyCode)
+    /// The saved shortcut; settings from before 1.5.1 (one modifier plus an
+    /// optional key) carry over. Default: Fn held alone.
+    private static func storedHotkey(_ defaults: UserDefaults) -> HotkeyManager.Trigger {
+        if let data = defaults.data(forKey: Key.shortcut),
+           let saved = try? JSONDecoder().decode(HotkeyManager.Trigger.self, from: data),
+           saved.problem == nil {
+            return saved
+        }
+        let modifier = defaults.object(forKey: Key.modifier) as? Int ?? kVK_Function
+        let key = defaults.object(forKey: Key.trigger) as? Int ?? -1
+        let old = HotkeyManager.Trigger(modifiers: [modifier], key: key < 0 ? nil : key)
+        return old.problem == nil && HotkeyManager.Trigger.modifierKey(modifier) != nil ? old : .default
     }
 }
 
