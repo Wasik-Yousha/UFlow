@@ -358,3 +358,497 @@ private struct CleanupOptions: View {
         ))
     }
 }
+
+// =============================================================================
+// MARK: - Settings page in the main window (deck-styled)
+// =============================================================================
+
+/// The Settings page under the deck: the same recessed modules, silkscreen
+/// labels and hardware controls as the rest of the window. Everyday choices
+/// in four modules; the rest folded into MORE.
+struct SettingsPage: View {
+    @EnvironmentObject private var app: AppState
+    @State private var showMore = Self.snapshotBottom
+
+    /// DEBUG snapshots: `UFLOW_SNAPSHOT_BOTTOM=1` opens MORE and scrolls down.
+    private static var snapshotBottom: Bool {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_BOTTOM"] != nil
+        #else
+        false
+        #endif
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: Tok.S.s16) {
+                // Side-by-side modules share one height, like a rack.
+                HStack(alignment: .top, spacing: Tok.S.s16) {
+                    DeckPanel(title: "Shortcut") { ShortcutModule() }
+                    DeckPanel(title: "Language") { LanguageModule() }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: Tok.S.s16) {
+                    DeckPanel(title: "Clean-up") { CleanupModule(cleanup: app.cleanup) }
+                    DeckPanel(title: "General") { GeneralModule() }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                MoreModule(expanded: $showMore)
+            }
+            .padding(.top, Tok.S.s4)
+            .padding(.bottom, Tok.S.s24)
+        }
+        .scrollIndicators(.never)
+        .defaultScrollAnchor(Self.snapshotBottom ? .bottom : .top)
+    }
+}
+
+// MARK: Building blocks
+
+/// A recessed module with a silkscreened title, sized to its content.
+private struct DeckPanel<Content: View>: View {
+    let title: String
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s12) {
+            SilkLabel(text: title)
+            content
+        }
+        .padding(.horizontal, Tok.S.s16)
+        .padding(.top, Tok.S.s8)
+        .padding(.bottom, Tok.S.s16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Tok.C.panelFace, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
+    }
+}
+
+/// One line in a module: a name on the left, a control on the right.
+private struct DeckRow<Control: View>: View {
+    let label: String
+    @ViewBuilder var control: Control
+
+    var body: some View {
+        HStack(spacing: Tok.S.s12) {
+            Text(label)
+                .tokType(Tok.T.term)
+                .foregroundStyle(Tok.C.textPrimary)
+            Spacer(minLength: Tok.S.s8)
+            control
+        }
+        .frame(minHeight: 30)
+    }
+}
+
+/// Small explanatory text under a row.
+private struct DeckNote: View {
+    let text: String
+    var tint: Color = Tok.C.textSecondary
+    var body: some View {
+        Text(text)
+            .tokType(Tok.T.caption)
+            .foregroundStyle(tint)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A rocker switch: a dark well with a lit lamp when on.
+private struct DeckSwitch: View {
+    @Binding var isOn: Bool
+    var enabled = true
+
+    var body: some View {
+        Button {
+            guard enabled else { return }
+            SoundKit.play(.tabSwitch)
+            withAnimation(Tok.M.hover) { isOn.toggle() }
+        } label: {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule()
+                    .fill(Tok.C.field)
+                    .overlay(Capsule().strokeBorder(Tok.C.panelRule, lineWidth: Tok.W.hairline))
+                    .frame(width: 40, height: 20)
+                Circle()
+                    .fill(isOn ? Tok.C.ledLamp : Tok.C.stopTop)
+                    .shadow(color: isOn ? Tok.C.ledLamp.opacity(Tok.Sh.ledGlowOpacity) : .clear,
+                            radius: Tok.Sh.ledGlowRadius)
+                    .frame(width: 14, height: 14)
+                    .padding(.horizontal, 3)
+            }
+            .opacity(enabled ? 1 : 0.4)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isOn ? [.isSelected] : [])
+    }
+}
+
+/// A recessed readout that opens a menu: the current value and a chevron.
+private struct DeckMenu<Value: Hashable>: View {
+    let value: Value
+    let options: [Value]
+    let name: (Value) -> String
+    let select: (Value) -> Void
+
+    var body: some View {
+        Menu {
+            ForEach(options, id: \.self) { option in
+                Button {
+                    select(option)
+                } label: {
+                    if option == value { Label(name(option), systemImage: "checkmark") } else { Text(name(option)) }
+                }
+            }
+        } label: {
+            HStack(spacing: Tok.S.s8) {
+                Text(name(value))
+                    .tokType(Tok.T.term)
+                    .foregroundStyle(Tok.C.accent)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Tok.C.textTertiary)
+            }
+            .padding(.horizontal, Tok.S.s12)
+            .frame(height: 30)
+            .background(Tok.C.field, in: RoundedRectangle(cornerRadius: Tok.R.card, style: .continuous))
+            .emboss(Tok.R.card, inset: true)
+            .contentShape(.rect)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+    }
+}
+
+/// Two or more hardware keys side by side; the chosen one is lit.
+private struct DeckSegments<Value: Hashable>: View {
+    let value: Value
+    let options: [(Value, String)]
+    let select: (Value) -> Void
+
+    var body: some View {
+        HStack(spacing: Tok.S.s4) {
+            ForEach(options, id: \.0) { option, title in
+                let selected = option == value
+                Button {
+                    SoundKit.play(.tabSwitch)
+                    select(option)
+                } label: {
+                    Text(title)
+                        .tokType(Tok.T.button)
+                        .foregroundStyle(selected ? Tok.C.accent : Tok.C.textSecondary)
+                        .padding(.horizontal, Tok.S.s12)
+                        .frame(height: 28)
+                        .background(selected ? Tok.C.surfaceRaised : Tok.C.field,
+                                    in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+                        .overlay(alignment: .bottom) {
+                            if selected { Rectangle().fill(Tok.C.accent).frame(height: Tok.W.medium) }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+                        .emboss(Tok.R.panel, inset: !selected)
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+}
+
+/// A selectable line with an indicator lamp, like a deck's input selector.
+private struct DeckSelector: View {
+    let title: String
+    let selected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            SoundKit.play(.tabSwitch)
+            action()
+        } label: {
+            HStack(spacing: Tok.S.s12) {
+                Circle()
+                    .fill(selected ? Tok.C.ledLamp : Tok.C.ledLampOff)
+                    .shadow(color: selected ? Tok.C.ledLamp.opacity(Tok.Sh.ledGlowOpacity) : .clear,
+                            radius: Tok.Sh.ledGlowRadius)
+                    .frame(width: 8, height: 8)
+                Text(title)
+                    .tokType(Tok.T.term)
+                    .foregroundStyle(selected ? Tok.C.textPrimary : Tok.C.textSecondary)
+                Spacer()
+            }
+            .padding(.horizontal, Tok.S.s12)
+            .frame(height: 30)
+            .background(selected || hovering ? Tok.C.surfaceRaised : .clear,
+                        in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(Tok.M.hover, value: hovering)
+    }
+}
+
+// MARK: Modules
+
+private struct ShortcutModule: View {
+    @EnvironmentObject private var app: AppState
+    @State private var recording = false
+    @State private var message: String?
+
+    private typealias Trigger = HotkeyManager.Trigger
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s8) {
+            DeckRow(label: "Hold") {
+                DeckMenu(value: holdSelection, options: holdOptions, name: Trigger.holdName) { setHold($0) }
+            }
+            DeckRow(label: "And press") {
+                DeckMenu(value: app.settings.hotkey.key, options: keyOptions,
+                         name: { $0.map(Trigger.keyName) ?? "Nothing" }) { app.settings.hotkey.key = $0 }
+            }
+            if app.settings.hotkey.key != nil {
+                DeckRow(label: "Mode") {
+                    DeckSegments(value: app.settings.effectiveHotkeyMode,
+                                 options: [(.hold, "Hold"), (.toggle, "Tap")]) { app.settings.hotkeyMode = $0 }
+                }
+            }
+            DeckNote(text: app.settings.hotkey == .default
+                     ? "Hold Fn, talk, let go. No Fn key on your keyboard? Choose Right Option."
+                     : app.settings.effectiveHotkeyMode.detail)
+            HStack(spacing: Tok.S.s8) {
+                if recording {
+                    Text("Press your shortcut\u{2026}")
+                        .tokType(Tok.T.caption)
+                        .foregroundStyle(Tok.C.accent)
+                    TokTextButton(title: "Cancel", tint: Tok.C.textSecondary, sound: .tabSwitch) {
+                        app.cancelHotkeyRecording()
+                    }
+                } else {
+                    TokTextButton(title: "Record other keys", sound: .tabSwitch, bordered: true) { record() }
+                }
+            }
+            if let message { DeckNote(text: message, tint: Tok.C.danger) }
+        }
+        .onDisappear { if recording { app.cancelHotkeyRecording() } }
+    }
+
+    private var holdOptions: [[Int]] {
+        let current = app.settings.hotkey.modifiers
+        let standard = Trigger.holdChoices
+        return standard.contains { Trigger.sameModifiers($0, current) } ? standard : [current] + standard
+    }
+
+    private var holdSelection: [Int] {
+        let current = app.settings.hotkey.modifiers
+        return holdOptions.first { Trigger.sameModifiers($0, current) } ?? current
+    }
+
+    private var keyOptions: [Int?] {
+        let modifiers = app.settings.hotkey.modifiers
+        var keys: [Int?] = modifiers.isEmpty ? [] : [nil]
+        let valid = Trigger.keyChoices.filter { Trigger(modifiers: modifiers, key: $0).problem == nil }
+        if let key = app.settings.hotkey.key, !valid.contains(key) { keys.append(key) }
+        return keys + valid.map { Optional($0) }
+    }
+
+    private func setHold(_ modifiers: [Int]) {
+        var trigger = app.settings.hotkey
+        trigger.modifiers = modifiers
+        if trigger.problem != nil { trigger.key = modifiers.isEmpty ? kVK_F5 : nil }
+        app.settings.hotkey = trigger
+    }
+
+    private func record() {
+        guard app.hotkeyInstalled else {
+            message = "Allow UFlow in System Settings → Privacy & Security → Input Monitoring first."
+            return
+        }
+        message = nil
+        recording = true
+        app.recordHotkey { result in
+            recording = false
+            if case .rejected(let reason) = result { message = reason }
+        }
+    }
+}
+
+private struct LanguageModule: View {
+    @EnvironmentObject private var app: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s4) {
+            ForEach(SpeechLanguage.allCases, id: \.self) { language in
+                DeckSelector(title: language.label, selected: app.settings.language == language) {
+                    app.settings.language = language
+                }
+            }
+            DeckNote(text: app.settings.language.detail)
+                .padding(.top, Tok.S.s4)
+            if app.settings.language.usesWhisper {
+                DeckNote(text: app.engineDetailText, tint: Tok.C.engineTag)
+            }
+            if app.settings.language.usesBanglaModel {
+                // Required by the model's licence (Indic Open Model License v1.0).
+                Text("Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat.")
+                    .tokType(Tok.T.caption)
+                    .foregroundStyle(Tok.C.textTertiary)
+            }
+        }
+    }
+}
+
+private struct CleanupModule: View {
+    @EnvironmentObject private var app: AppState
+    @ObservedObject var cleanup: CleanupController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s8) {
+            DeckRow(label: "Clean up what I say") {
+                DeckSwitch(isOn: Binding(
+                    get: { app.settings.cleanupEnabled && cleanup.isReady },
+                    set: { app.settings.cleanupEnabled = $0 }
+                ), enabled: cleanup.isReady)
+            }
+            switch cleanup.phase {
+            case .notDownloaded:
+                DeckRow(label: "\(cleanup.model.displayName) · \(cleanup.sizeText)") {
+                    TokTextButton(title: "Download", sound: .tabSwitch, bordered: true) { cleanup.startDownload() }
+                }
+                if let standIn = cleanup.standIn {
+                    DeckNote(text: "Using \(standIn.displayName) until then.")
+                }
+            case .downloading(let fraction):
+                DeckRow(label: "Downloading") {
+                    HStack(spacing: Tok.S.s8) {
+                        ProgressView(value: fraction).frame(width: 110).tint(Tok.C.accent)
+                        Text("\(Int(fraction * 100))%")
+                            .tokType(Tok.T.count)
+                            .foregroundStyle(Tok.C.textSecondary)
+                            .monospacedDigit()
+                        TokTextButton(title: "Cancel", tint: Tok.C.textSecondary, sound: .tabSwitch) {
+                            cleanup.cancelDownload()
+                        }
+                    }
+                }
+            case .ready:
+                DeckRow(label: cleanup.model.displayName) {
+                    Text("Installed").tokType(Tok.T.count).foregroundStyle(Tok.C.micLive)
+                }
+            case .failed(let reason):
+                DeckRow(label: "Download failed") {
+                    TokTextButton(title: "Try again", sound: .tabSwitch, bordered: true) { cleanup.startDownload() }
+                }
+                DeckNote(text: reason, tint: Tok.C.danger)
+            }
+            DeckNote(text: "Removes stutters and slips (\u{201C}at five, no sorry, six\u{201D} → \u{201C}at six\u{201D}) and adds punctuation. Runs on your Mac.")
+        }
+    }
+}
+
+private struct GeneralModule: View {
+    @EnvironmentObject private var app: AppState
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s8) {
+            DeckRow(label: "Sounds") {
+                DeckSwitch(isOn: Binding(get: { app.settings.soundEnabled }, set: { app.settings.soundEnabled = $0 }))
+            }
+            DeckRow(label: "Open at login") {
+                DeckSwitch(isOn: Binding(get: { app.settings.launchAtLogin }, set: { app.settings.launchAtLogin = $0 }))
+            }
+            DeckRow(label: "Appearance") {
+                DeckSegments(value: app.settings.appearance,
+                             options: AppearancePreference.allCases.map { ($0, $0 == .system ? "Auto" : $0.label) }) {
+                    app.settings.appearance = $0
+                }
+            }
+            DeckNote(text: "\(GlobalShortcut.Combo.pasteLast.symbol) pastes your last dictation again. Nothing you say leaves this Mac.")
+        }
+    }
+}
+
+private struct MoreModule: View {
+    @EnvironmentObject private var app: AppState
+    @Binding var expanded: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Tok.S.s12) {
+            Button {
+                SoundKit.play(.tabSwitch)
+                withAnimation(Tok.M.sheet) { expanded.toggle() }
+            } label: {
+                HStack(spacing: Tok.S.s8) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .bold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                    Text("More settings")
+                        .tokType(Tok.T.tab)
+                    Spacer()
+                }
+                .foregroundStyle(expanded ? Tok.C.accent : Tok.C.textSecondary)
+                .frame(height: 28)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                HStack(alignment: .top, spacing: Tok.S.s32) {
+                    VStack(alignment: .leading, spacing: Tok.S.s8) {
+                        DeckRow(label: "Speech model") {
+                            DeckMenu(value: app.settings.backend, options: BackendPreference.allCases,
+                                     name: \.label) { app.settings.backend = $0 }
+                        }
+                        if app.settings.language.usesWhisper {
+                            DeckRow(label: "Transcribe long Bangla while I talk") {
+                                switchFor(\.chunkWhileTalking)
+                            }
+                        }
+                        if app.cleanup.choices.count > 1 {
+                            DeckRow(label: "Clean-up model") {
+                                DeckMenu(value: app.cleanup.model, options: app.cleanup.choices,
+                                         name: \.displayName) { app.cleanup.choose($0) }
+                            }
+                        }
+                        DeckRow(label: "Polish like an editor") { switchFor(\.polishCleanup) }
+                        DeckRow(label: "Leave out spoken padding") { switchFor(\.dropPadding) }
+                        DeckRow(label: "Format for the app I'm in") { switchFor(\.formatForApp) }
+                    }
+                    VStack(alignment: .leading, spacing: Tok.S.s8) {
+                        DeckRow(label: "Learn from my corrections") { switchFor(\.learnFromCorrections) }
+                        DeckRow(label: "Keep recordings on this Mac") { switchFor(\.keepRecordings) }
+                        DeckRow(label: "Show in menu bar") { switchFor(\.showMenuBarItem) }
+                        DeckRow(label: "Check for updates") { switchFor(\.checkForUpdates) }
+                        HStack(spacing: Tok.S.s16) {
+                            TokTextButton(title: "Dictionary file", sound: .tabSwitch, bordered: true) {
+                                Store.reveal(app.dictionary.fileURL)
+                            }
+                            TokTextButton(title: "Recordings (\(Recordings.count))", sound: .tabSwitch, bordered: true) {
+                                try? FileManager.default.createDirectory(at: Recordings.directory, withIntermediateDirectories: true)
+                                NSWorkspace.shared.open(Recordings.directory)
+                            }
+                            if app.cleanup.isReady {
+                                TokTextButton(title: "Remove clean-up model", tint: Tok.C.danger, sound: .tabSwitch) {
+                                    app.cleanup.remove()
+                                }
+                            }
+                        }
+                        .padding(.top, Tok.S.s4)
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
+        .padding(.horizontal, Tok.S.s16)
+        .padding(.vertical, Tok.S.s8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Tok.C.panelFace, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
+    }
+
+    private func switchFor(_ key: ReferenceWritableKeyPath<AppSettings, Bool>) -> DeckSwitch {
+        DeckSwitch(isOn: Binding(get: { app.settings[keyPath: key] }, set: { app.settings[keyPath: key] = $0 }))
+    }
+}

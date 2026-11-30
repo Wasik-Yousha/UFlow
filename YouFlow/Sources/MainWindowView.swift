@@ -50,7 +50,7 @@ struct MainWindowView: View {
                     case .transcriptions: TranscriptionsView()
                     case .dictionary: DictionaryView()
                     case .voiceNotes: VoiceNotesView()
-                    case .settings: SettingsView(embedded: true)
+                    case .settings: SettingsPage()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
