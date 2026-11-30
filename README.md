@@ -21,9 +21,9 @@ Install in one line — paste into Terminal:
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
 
-## New in 1.5.1: set your shortcut by pressing it
+## New in 1.5.1: many more hotkeys
 
-Settings → Hotkey → **Change**, then press any combination: Right Option, Control + Option, Fn + Space, Command + Shift + D, F5. Whatever you press is what starts dictation. Settings is also shorter.
+Settings → Hotkey: hold Fn, Right Option, Right Command, Control + Option and more, plus Space, any letter, number, F1–F20 or an arrow. Anything not listed: **Record a Shortcut…** and press it. Keyboards without an Fn key work. Settings is also shorter.
 
 ## New in 1.5: voice notes, voice shortcuts, and it knows where you're typing
 
@@ -121,9 +121,9 @@ Hold `Fn` anywhere. A small recorder bar appears at the bottom of the screen:
 
 Say your thing. Let go of `Fn`. The bar goes away and your words get typed into whatever you were using — the email, the terminal, the text field. Not the clipboard. Where the cursor actually was.
 
-That's the default: hold `Fn` alone. To use something else, open Settings (`Cmd`+`,`), click **Change** next to Shortcut and press the keys you want: one key like Right Option, two together like Control + Option, or a combination like Fn + Space or Command + Shift + D. With a combination you can also choose tap-to-toggle.
+That's the default: hold `Fn` alone. To change it, open Settings (`Cmd`+`,`) → Hotkey. **Hold** has Fn, Right Option, Right Command, Control, Option, Command, Shift and two-key pairs like Control + Option; **And press** adds Space, a letter, a number, F1–F20 or an arrow. Anything else: **Record a Shortcut…** and press it. With a second key you can also choose tap-to-toggle.
 
-**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac. Click **Change** and press Right Option.
+**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac. Choose **Right Option** under Hold.
 
 If you'd rather see what you're doing, there's a window with the RECORD and STOP keys, and everything you've dictated:
 

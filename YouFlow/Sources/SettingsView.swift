@@ -8,7 +8,28 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("Shortcut") { HotkeyRecorder() }
+                Picker("Hold", selection: Binding(
+                    get: { holdSelection },
+                    set: { setHold($0) }
+                )) {
+                    ForEach(holdOptions, id: \.self) { modifiers in
+                        Text(HotkeyManager.Trigger.holdName(modifiers)).tag(modifiers)
+                    }
+                }
+
+                Picker("And press", selection: Binding(
+                    get: { app.settings.hotkey.key },
+                    set: { app.settings.hotkey.key = $0 }
+                )) {
+                    if !app.settings.hotkey.modifiers.isEmpty {
+                        Text("Nothing").tag(Int?.none)
+                    }
+                    ForEach(keyOptions, id: \.self) { key in
+                        Text(HotkeyManager.Trigger.keyName(key)).tag(Optional(key))
+                    }
+                }
+
+                LabeledContent("Something else?") { HotkeyRecorder() }
 
                 Picker("Behavior", selection: Binding(
                     get: { app.settings.effectiveHotkeyMode },
@@ -28,7 +49,7 @@ struct SettingsView: View {
                     Text(app.settings.effectiveHotkeyMode.detail
                          + " \(GlobalShortcut.Combo.pasteLast.symbol) pastes the last dictation again.")
                     if app.settings.hotkey == .default {
-                        Text("No Fn key on your keyboard? Click Change and press Right Option.")
+                        Text("No Fn key on your keyboard? Choose Right Option.")
                     }
                 }
                 .foregroundStyle(.secondary)
@@ -165,6 +186,39 @@ struct SettingsView: View {
         .fixedSize(horizontal: false, vertical: formHeight == nil)
     }
 
+    // MARK: Hotkey menus
+
+    /// The Hold menu, plus the current combination if it was recorded and
+    /// isn't one of the standard choices.
+    private var holdOptions: [[Int]] {
+        let current = app.settings.hotkey.modifiers
+        let standard = HotkeyManager.Trigger.holdChoices
+        return standard.contains { HotkeyManager.Trigger.sameModifiers($0, current) } ? standard : [current] + standard
+    }
+
+    private var holdSelection: [Int] {
+        let current = app.settings.hotkey.modifiers
+        return holdOptions.first { HotkeyManager.Trigger.sameModifiers($0, current) } ?? current
+    }
+
+    /// Keys that make a valid hotkey with the chosen Hold (no Shift + letter,
+    /// only F keys alone), plus a recorded key that isn't in the list.
+    private var keyOptions: [Int] {
+        let modifiers = app.settings.hotkey.modifiers
+        var keys = HotkeyManager.Trigger.keyChoices.filter {
+            HotkeyManager.Trigger(modifiers: modifiers, key: $0).problem == nil
+        }
+        if let key = app.settings.hotkey.key, !keys.contains(key) { keys.insert(key, at: 0) }
+        return keys
+    }
+
+    private func setHold(_ modifiers: [Int]) {
+        var trigger = app.settings.hotkey
+        trigger.modifiers = modifiers
+        if trigger.problem != nil { trigger.key = modifiers.isEmpty ? kVK_F5 : nil }
+        app.settings.hotkey = trigger
+    }
+
     /// 640 pt and scrolling; a debug snapshot can ask for the whole form.
     private var formHeight: CGFloat? {
         #if DEBUG
@@ -174,8 +228,8 @@ struct SettingsView: View {
     }
 }
 
-/// Settings → Hotkey: shows the shortcut; Change listens for the next
-/// combination pressed, through the same listener that runs dictation.
+/// Settings → Hotkey: for a combination the menus don't list, listens for
+/// the next one pressed, through the same listener that runs dictation.
 private struct HotkeyRecorder: View {
     @EnvironmentObject private var app: AppState
     @State private var recording = false
@@ -183,17 +237,13 @@ private struct HotkeyRecorder: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
-            HStack(spacing: 8) {
-                if recording {
+            if recording {
+                HStack(spacing: 8) {
                     Text("Press your shortcut\u{2026}").foregroundStyle(Tok.C.accent)
                     Button("Cancel") { app.cancelHotkeyRecording() }
-                } else {
-                    Text(app.hotkeyDescription).foregroundStyle(Tok.C.accent)
-                    Button("Change") { start() }
-                    if app.settings.hotkey != .default {
-                        Button("Reset") { app.settings.hotkey = .default; message = nil }
-                    }
                 }
+            } else {
+                Button("Record a Shortcut\u{2026}") { start() }
             }
             if let message {
                 Text(message).font(.caption).foregroundStyle(.red).multilineTextAlignment(.trailing)
