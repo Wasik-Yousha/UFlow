@@ -1,12 +1,19 @@
 import Carbon.HIToolbox
 import SwiftUI
 
-/// Cmd+, — the hotkey and the model, plus the two switches the interface added.
+/// Settings: the everyday choices up top, everything else folded under
+/// More settings. Shown as a page in the main window and as the Cmd+, window.
 struct SettingsView: View {
     @EnvironmentObject private var app: AppState
+    /// Shown as a page in the main window rather than its own window.
+    var embedded = false
+
+    @State private var showMore = false
 
     var body: some View {
         Form {
+            // MARK: Everyday
+
             Section {
                 Picker("Hold", selection: Binding(
                     get: { holdSelection },
@@ -29,28 +36,26 @@ struct SettingsView: View {
                     }
                 }
 
-                LabeledContent("Something else?") { HotkeyRecorder() }
-
-                Picker("Behavior", selection: Binding(
-                    get: { app.settings.effectiveHotkeyMode },
-                    set: { app.settings.hotkeyMode = $0 }
-                )) {
-                    ForEach(HotkeyMode.allCases, id: \.self) { mode in
-                        Text(mode.label).tag(mode)
+                // Only a two-key shortcut can toggle: alone, every stray tap would record.
+                if app.settings.hotkey.key != nil {
+                    Picker("Behavior", selection: Binding(
+                        get: { app.settings.effectiveHotkeyMode },
+                        set: { app.settings.hotkeyMode = $0 }
+                    )) {
+                        ForEach(HotkeyMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
                     }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
-                // Modifiers alone always hold: as a toggle every stray tap would record.
-                .disabled(app.settings.hotkey.key == nil)
             } header: {
-                Text("Hotkey")
+                Text("Shortcut")
             } footer: {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(app.settings.effectiveHotkeyMode.detail
-                         + " \(GlobalShortcut.Combo.pasteLast.symbol) pastes the last dictation again.")
-                    if app.settings.hotkey == .default {
-                        Text("No Fn key on your keyboard? Choose Right Option.")
-                    }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(app.settings.hotkey == .default
+                         ? "Hold Fn, talk, let go. No Fn key on your keyboard? Choose Right Option."
+                         : app.settings.effectiveHotkeyMode.detail)
+                    HotkeyRecorder()
                 }
                 .foregroundStyle(.secondary)
             }
@@ -64,126 +69,121 @@ struct SettingsView: View {
                         Text(language.label).tag(language)
                     }
                 }
-                .pickerStyle(.radioGroup) // four long labels don't fit segmented
+                .pickerStyle(.radioGroup)
+                .labelsHidden()
                 Text(app.settings.language.detail)
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                if app.settings.language.usesWhisper {
+                    Text(app.engineDetailText)
+                        .font(.callout)
+                        .foregroundStyle(Tok.C.accent)
+                }
                 if app.settings.language.usesBanglaModel {
                     // Required by the model's licence (Indic Open Model License v1.0).
                     Text("Built with Indic-Transcribe-Flex from Bodhan AI / AI4Bharat.")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
-                if app.settings.language.usesWhisper {
-                    Text(app.engineDetailText)
-                        .font(.callout)
-                        .foregroundStyle(Tok.C.accent)
-                    Toggle("Transcribe long dictations while I talk", isOn: Binding(
-                        get: { app.settings.chunkWhileTalking },
-                        set: { app.settings.chunkWhileTalking = $0 }
-                    ))
-                    Text("Bangla is transcribed at each pause, so letting go waits only for the last few seconds.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
-                Picker("Model", selection: Binding(
-                    get: { app.settings.backend },
-                    set: { app.settings.backend = $0 }
-                )) {
-                    ForEach(BackendPreference.allCases, id: \.self) { preference in
-                        Text(preference.label).tag(preference)
-                    }
-                }
-                .disabled(app.settings.language == .banglaOnly) // the only mode with no Apple model
-                Text(app.settings.backend.detail)
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
             } header: {
-                Text("Model")
-            } footer: {
-                Text("Changing this reloads the on-device model, which takes a moment before the next recording.")
-                    .foregroundStyle(.secondary)
+                Text("Language")
             }
 
             CleanupSection(cleanup: app.cleanup)
 
             Section {
-                Picker("Appearance", selection: Binding(
-                    get: { app.settings.appearance },
-                    set: { app.settings.appearance = $0 }
-                )) {
-                    ForEach(AppearancePreference.allCases, id: \.self) { option in
-                        Text(option.label).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                Toggle("Transport sounds", isOn: Binding(
+                Toggle("Sounds", isOn: Binding(
                     get: { app.settings.soundEnabled },
                     set: { app.settings.soundEnabled = $0 }
                 ))
-                Toggle("Show menu bar item", isOn: Binding(
-                    get: { app.settings.showMenuBarItem },
-                    set: { app.settings.showMenuBarItem = $0 }
-                ))
-                Toggle("Launch at login", isOn: Binding(
+                Toggle("Open at login", isOn: Binding(
                     get: { app.settings.launchAtLogin },
                     set: { app.settings.launchAtLogin = $0 }
                 ))
-                Toggle("Check for updates", isOn: Binding(
-                    get: { app.settings.checkForUpdates },
-                    set: { app.settings.checkForUpdates = $0 }
-                ))
             } header: {
-                Text("Interface")
-            } footer: {
-                Text("The update check only asks GitHub for the latest version number.")
-                    .foregroundStyle(.secondary)
+                Text("General")
             }
 
-            Section("Dictionary") {
-                LabeledContent("File") {
-                    Button("Reveal dictionary.txt") {
-                        Store.reveal(app.dictionary.fileURL)
-                    }
-                }
-                Text("\(app.dictionary.entries.count) entries. Edit the file in any text editor — UFlow re-reads it when you come back.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            // MARK: Everything else, folded away
 
-                Toggle("Learn from my corrections", isOn: Binding(
-                    get: { app.settings.learnFromCorrections },
-                    set: { app.settings.learnFromCorrections = $0 }
-                ))
-                Text("Fix a misheard word right after dictating and UFlow suggests it for your dictionary. Nothing leaves your Mac.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-
-                Toggle("Keep recordings to improve accuracy", isOn: Binding(
-                    get: { app.settings.keepRecordings },
-                    set: { app.settings.keepRecordings = $0 }
-                ))
-                Text("Keeps the newest \(Recordings.limit) recordings on this Mac so you can correct them in Transcriptions. Never uploaded.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                LabeledContent("Recordings") {
-                    HStack(spacing: 8) {
-                        Text("\(Recordings.count)").monospacedDigit().foregroundStyle(.secondary)
-                        Button("Show") {
-                            try? FileManager.default.createDirectory(at: Recordings.directory, withIntermediateDirectories: true)
-                            NSWorkspace.shared.open(Recordings.directory)
-                        }
-                        Button("Delete All") { Recordings.deleteAll() }
-                    }
+            Section {
+                DisclosureGroup("More settings", isExpanded: $showMore) {
+                    moreSettings
                 }
             }
         }
         .formStyle(.grouped)
+        .scrollContentBackground(embedded ? .hidden : .automatic)
         // Fixed height, scrolling: the full form is taller than a laptop
         // screen, and a window sized to fit it left the bottom unreachable.
-        .frame(width: 460, height: formHeight)
-        .fixedSize(horizontal: false, vertical: formHeight == nil)
+        .frame(width: embedded ? nil : 460, height: embedded ? nil : formHeight)
+        .frame(maxWidth: embedded ? 620 : nil)
+        .fixedSize(horizontal: false, vertical: !embedded && formHeight == nil)
+    }
+
+    /// Settings most people never touch. Each has one line of explanation.
+    @ViewBuilder private var moreSettings: some View {
+        Picker("Speech model", selection: Binding(
+            get: { app.settings.backend },
+            set: { app.settings.backend = $0 }
+        )) {
+            ForEach(BackendPreference.allCases, id: \.self) { preference in
+                Text(preference.label).tag(preference)
+            }
+        }
+        .disabled(app.settings.language == .banglaOnly) // the only mode with no Apple model
+
+        if app.settings.language.usesWhisper {
+            Toggle("Transcribe long Bangla while I talk", isOn: Binding(
+                get: { app.settings.chunkWhileTalking },
+                set: { app.settings.chunkWhileTalking = $0 }
+            ))
+        }
+
+        CleanupOptions(cleanup: app.cleanup)
+
+        Toggle("Learn from my corrections", isOn: Binding(
+            get: { app.settings.learnFromCorrections },
+            set: { app.settings.learnFromCorrections = $0 }
+        ))
+        Toggle("Keep recordings on this Mac", isOn: Binding(
+            get: { app.settings.keepRecordings },
+            set: { app.settings.keepRecordings = $0 }
+        ))
+        if app.settings.keepRecordings || Recordings.count > 0 {
+            LabeledContent("\(Recordings.count) recordings") {
+                HStack(spacing: 8) {
+                    Button("Show") {
+                        try? FileManager.default.createDirectory(at: Recordings.directory, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(Recordings.directory)
+                    }
+                    Button("Delete All") { Recordings.deleteAll() }
+                }
+            }
+        }
+        LabeledContent("Dictionary file") {
+            Button("Reveal") { Store.reveal(app.dictionary.fileURL) }
+        }
+
+        Picker("Appearance", selection: Binding(
+            get: { app.settings.appearance },
+            set: { app.settings.appearance = $0 }
+        )) {
+            ForEach(AppearancePreference.allCases, id: \.self) { option in
+                Text(option.label).tag(option)
+            }
+        }
+        Toggle("Show in menu bar", isOn: Binding(
+            get: { app.settings.showMenuBarItem },
+            set: { app.settings.showMenuBarItem = $0 }
+        ))
+        Toggle("Check for updates", isOn: Binding(
+            get: { app.settings.checkForUpdates },
+            set: { app.settings.checkForUpdates = $0 }
+        ))
+        Text("\(GlobalShortcut.Combo.pasteLast.symbol) pastes your last dictation again. Nothing you say leaves this Mac.")
+            .font(.callout)
+            .foregroundStyle(.secondary)
     }
 
     // MARK: Hotkey menus
@@ -236,17 +236,19 @@ private struct HotkeyRecorder: View {
     @State private var message: String?
 
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
+        VStack(alignment: .leading, spacing: 4) {
             if recording {
                 HStack(spacing: 8) {
                     Text("Press your shortcut\u{2026}").foregroundStyle(Tok.C.accent)
                     Button("Cancel") { app.cancelHotkeyRecording() }
                 }
             } else {
-                Button("Record a Shortcut\u{2026}") { start() }
+                Button("Other keys? Record a shortcut\u{2026}") { start() }
+                    .buttonStyle(.link)
+                    .foregroundStyle(Tok.C.accent)
             }
             if let message {
-                Text(message).font(.caption).foregroundStyle(.red).multilineTextAlignment(.trailing)
+                Text(message).font(.caption).foregroundStyle(.red)
             }
         }
         .onDisappear { if recording { app.cancelHotkeyRecording() } }
@@ -266,7 +268,8 @@ private struct HotkeyRecorder: View {
     }
 }
 
-/// Settings → Clean-up: the one model this Mac's memory suits, and its download.
+/// Settings → Clean-up: on/off and the model's download. The finer switches
+/// live in More settings (`CleanupOptions`).
 private struct CleanupSection: View {
     @EnvironmentObject private var app: AppState
     @ObservedObject var cleanup: CleanupController
@@ -280,55 +283,13 @@ private struct CleanupSection: View {
             ))
             .disabled(!cleanup.isReady)
 
-            Toggle("Polish like an editor", isOn: Binding(
-                get: { app.settings.polishCleanup },
-                set: { app.settings.polishCleanup = $0 }
-            ))
-            .disabled(!cleanup.isReady)
-            Text("Also cuts filler and abandoned starts. Never drops না/not, a number or a name.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Toggle("Leave out spoken padding", isOn: Binding(
-                get: { app.settings.dropPadding },
-                set: { app.settings.dropPadding = $0 }
-            ))
-            Text("Leaves out \u{201C}আচ্ছা শোনো, তোমাকে একটা কথা বলি\u{201D}, \u{201C}the thing is\u{201D} and the like.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            Toggle("Format for the app I'm in", isOn: Binding(
-                get: { app.settings.formatForApp },
-                set: { app.settings.formatForApp = $0 }
-            ))
-            Text("Plain text in code editors and terminals; no closing period on one-line chat messages.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-
-            if cleanup.choices.count > 1 {
-                Picker("Model", selection: Binding(
-                    get: { cleanup.model },
-                    set: { cleanup.choose($0) }
-                )) {
-                    ForEach(cleanup.choices, id: \.self) { choice in
-                        Text("\(choice.displayName) — \(choice.tradeoff)").tag(choice)
-                    }
-                }
-                LabeledContent("Download size") { Text(cleanup.sizeText).monospacedDigit() }
-            } else {
-                LabeledContent("Model") {
-                    Text("\(cleanup.model.displayName) · \(cleanup.sizeText)")
-                        .monospacedDigit()
-                }
-            }
-
             switch cleanup.phase {
             case .notDownloaded:
-                LabeledContent("Status") {
+                LabeledContent("\(cleanup.model.displayName) · \(cleanup.sizeText)") {
                     Button("Download") { cleanup.startDownload() }
                 }
                 if let standIn = cleanup.standIn {
-                    Text("Using \(standIn.displayName), already on this Mac, until this one is downloaded.")
+                    Text("Using \(standIn.displayName) until then.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -341,14 +302,11 @@ private struct CleanupSection: View {
                     }
                 }
             case .ready:
-                LabeledContent("Status") {
-                    HStack(spacing: 8) {
-                        Text("Installed").foregroundStyle(Tok.C.accent)
-                        Button("Remove") { cleanup.remove() }
-                    }
+                LabeledContent(cleanup.model.displayName) {
+                    Text("Installed").foregroundStyle(Tok.C.accent)
                 }
             case .failed(let reason):
-                LabeledContent("Status") {
+                LabeledContent("Download failed") {
                     Button("Try again") { cleanup.startDownload() }
                 }
                 Text(reason)
@@ -358,8 +316,45 @@ private struct CleanupSection: View {
         } header: {
             Text("Clean-up")
         } footer: {
-            Text("Removes stutters and corrected slips (\u{201C}at five, no sorry, six\u{201D} → \u{201C}at six\u{201D}) and adds punctuation. Runs on your Mac; model picked for its \(cleanup.memoryText) of memory.")
+            Text("Removes stutters and slips (\u{201C}at five, no sorry, six\u{201D} → \u{201C}at six\u{201D}) and adds punctuation. Runs on your Mac.")
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// The clean-up switches most people leave alone.
+private struct CleanupOptions: View {
+    @EnvironmentObject private var app: AppState
+    @ObservedObject var cleanup: CleanupController
+
+    var body: some View {
+        if cleanup.choices.count > 1 {
+            Picker("Clean-up model", selection: Binding(
+                get: { cleanup.model },
+                set: { cleanup.choose($0) }
+            )) {
+                ForEach(cleanup.choices, id: \.self) { choice in
+                    Text("\(choice.displayName) — \(choice.tradeoff)").tag(choice)
+                }
+            }
+        }
+        if cleanup.isReady {
+            LabeledContent("Clean-up model file") {
+                Button("Remove") { cleanup.remove() }
+            }
+        }
+        Toggle("Polish like an editor", isOn: Binding(
+            get: { app.settings.polishCleanup },
+            set: { app.settings.polishCleanup = $0 }
+        ))
+        .disabled(!cleanup.isReady)
+        Toggle("Leave out spoken padding", isOn: Binding(
+            get: { app.settings.dropPadding },
+            set: { app.settings.dropPadding = $0 }
+        ))
+        Toggle("Format for the app I'm in", isOn: Binding(
+            get: { app.settings.formatForApp },
+            set: { app.settings.formatForApp = $0 }
+        ))
     }
 }

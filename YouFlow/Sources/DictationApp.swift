@@ -266,7 +266,7 @@ enum Snapshot {
         Task {
             // Let the window lay out, load fonts, and settle its animations.
             try? await Task.sleep(for: .seconds(2))
-            if ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] == "settings" {
+            if ProcessInfo.processInfo.environment["UFLOW_SNAPSHOT_TAB"] == "settings-window" {
                 captureSettings(to: path)
             } else {
                 capture(to: path)

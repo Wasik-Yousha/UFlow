@@ -3,13 +3,14 @@ import SwiftUI
 /// The main window: hardware deck on top, tabs, then the working area.
 struct MainWindowView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case transcriptions, dictionary, voiceNotes
+        case transcriptions, dictionary, voiceNotes, settings
         var id: String { rawValue }
         var title: String {
             switch self {
             case .transcriptions: "Transcriptions"
             case .dictionary: "Dictionary"
             case .voiceNotes: "Voice Notes"
+            case .settings: "Settings"
             }
         }
     }
@@ -49,6 +50,7 @@ struct MainWindowView: View {
                     case .transcriptions: TranscriptionsView()
                     case .dictionary: DictionaryView()
                     case .voiceNotes: VoiceNotesView()
+                    case .settings: SettingsView(embedded: true)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -169,7 +171,6 @@ private struct TabStrip: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Tok.C.accent)
-                SettingsButton()
             }
             .padding(.trailing, -Tok.S.s12)
         }
@@ -177,28 +178,6 @@ private struct TabStrip: View {
         .frame(height: Tok.L.tabStripHeight)
         .background(Tok.Grad.chassis, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
         .emboss(Tok.R.panel)
-    }
-}
-
-private struct SettingsButton: View {
-    @Environment(\.openSettings) private var openSettings
-    @State private var hovering = false
-
-    var body: some View {
-        Button {
-            SoundKit.play(.tabSwitch)
-            openSettings()
-        } label: {
-            Image(systemName: "gearshape.fill")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(hovering ? Tok.C.accent : Tok.C.textSecondary)
-                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .help("Settings\u{2026}")
-        .onHover { hovering = $0 }
-        .animation(Tok.M.hover, value: hovering)
     }
 }
 
