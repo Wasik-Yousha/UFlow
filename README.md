@@ -13,13 +13,19 @@ Hold Fn,   talk,   let go to STOP. The text lands where your cursor was, instant
 
 **Fast.** The model runs on your Mac, not on somebody's GPU in Virginia. English is transcribed while you're still talking, so the text is already waiting when you stop. No upload, no queue, no spinner.
 
-**[Download UFlow 1.5](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
+**[Download UFlow 1.5.1](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
 
 Install in one line — paste into Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
+
+## New in 1.5.1: many more hotkeys
+
+Settings → Shortcut: hold Fn, Right Option, Right Command, Control + Option and more, plus Space, any letter, number, F1–F20 or an arrow. Anything not listed: **Record a shortcut…** and press it. Keyboards without an Fn key work.
+
+Settings now opens inside the main window (the gear at the right of the tabs), with only the everyday choices showing (shortcut, language, clean-up, sounds, open at login); the rest is under **More settings**.
 
 ## New in 1.5: voice notes, voice shortcuts, and it knows where you're typing
 
@@ -117,9 +123,9 @@ Hold `Fn` anywhere. A small recorder bar appears at the bottom of the screen:
 
 Say your thing. Let go of `Fn`. The bar goes away and your words get typed into whatever you were using — the email, the terminal, the text field. Not the clipboard. Where the cursor actually was.
 
-That's the default — hold-to-talk on `Fn` alone, nothing to pair it with. In Settings (`Cmd`+`,`) you can pick another key to hold — Right Option, Right Command, Right Control, Right Shift, or Control, Option, Command or Shift on either side — pair it with a letter, number, Space or F1–F12, or switch to tap-to-toggle. The **Test** light shows when UFlow sees your key.
+That's the default: hold `Fn` alone. To change it, click the gear at the right of the tabs → Shortcut. **Hold** has Fn, Right Option, Right Command, Control, Option, Command, Shift and two-key pairs like Control + Option; **And press** adds Space, a letter, a number, F1–F20 or an arrow. Anything else: **Record a shortcut…** and press it. With a second key you can also choose tap-to-toggle.
 
-**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac at all. Choose **Right Option** or **Right Command** instead.
+**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac. Choose **Right Option** under Hold in Settings (the gear).
 
 If you'd rather see what you're doing, there's a window with the RECORD and STOP keys, and everything you've dictated:
 
@@ -195,7 +201,7 @@ Two things happen after that no agent can do on your behalf, because they're OS 
 
 Once granted, UFlow runs as a background menu-bar app with no Dock icon, and **hold `Fn` to talk** is the default hotkey — nothing else to set up.
 
-If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.5](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
+If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.5.1](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
 
 ⚠️ Not "Move to Trash" — Apple styles the destructive button green and makes it the visually obvious one.
 
@@ -223,7 +229,7 @@ cd ~/Downloads
 shasum -a 256 -c <(curl -fsSL https://github.com/Wasik-Yousha/UFlow/releases/latest/download/SHA256SUMS)
 ```
 
-`UFlow-1.5.dmg: OK` means the file you have is byte-for-byte the one that was built here.
+`UFlow-1.5.1.dmg: OK` means the file you have is byte-for-byte the one that was built here.
 It confirms the download arrived intact — it is not a signature, and it is not a substitute
 for notarization. If it ever says `FAILED`, don't install it.
 

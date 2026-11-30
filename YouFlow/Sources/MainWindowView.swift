@@ -3,13 +3,14 @@ import SwiftUI
 /// The main window: hardware deck on top, tabs, then the working area.
 struct MainWindowView: View {
     enum Tab: String, CaseIterable, Identifiable {
-        case transcriptions, dictionary, voiceNotes
+        case transcriptions, dictionary, voiceNotes, settings
         var id: String { rawValue }
         var title: String {
             switch self {
             case .transcriptions: "Transcriptions"
             case .dictionary: "Dictionary"
             case .voiceNotes: "Voice Notes"
+            case .settings: "Settings"
             }
         }
     }
@@ -49,6 +50,7 @@ struct MainWindowView: View {
                     case .transcriptions: TranscriptionsView()
                     case .dictionary: DictionaryView()
                     case .voiceNotes: VoiceNotesView()
+                    case .settings: SettingsPage()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,10 +152,13 @@ private struct SpeakerLayer: View {
 
 private struct TabStrip: View {
     @Binding var selection: MainWindowView.Tab
+    /// Where the gear goes back to when it's pressed a second time.
+    @State private var beforeSettings: MainWindowView.Tab = .transcriptions
 
     var body: some View {
         HStack(spacing: Tok.S.s8) {
-            ForEach(MainWindowView.Tab.allCases) { tab in
+            // Settings opens from the gear on the right, not a tab of its own.
+            ForEach(MainWindowView.Tab.allCases.filter { $0 != .settings }) { tab in
                 TabButton(tab: tab, isSelected: selection == tab) {
                     guard selection != tab else { return }
                     withAnimation(Tok.M.tab) { selection = tab }
@@ -169,36 +174,22 @@ private struct TabStrip: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Tok.C.accent)
-                SettingsButton()
+                SettingsButton(isSelected: selection == .settings) {
+                    withAnimation(Tok.M.tab) {
+                        if selection == .settings {
+                            selection = beforeSettings
+                        } else {
+                            beforeSettings = selection
+                            selection = .settings
+                        }
+                    }
+                }
             }
-            .padding(.trailing, -Tok.S.s12)
         }
         .padding(.horizontal, Tok.S.s12)
         .frame(height: Tok.L.tabStripHeight)
         .background(Tok.Grad.chassis, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
         .emboss(Tok.R.panel)
-    }
-}
-
-private struct SettingsButton: View {
-    @Environment(\.openSettings) private var openSettings
-    @State private var hovering = false
-
-    var body: some View {
-        Button {
-            SoundKit.play(.tabSwitch)
-            openSettings()
-        } label: {
-            Image(systemName: "gearshape.fill")
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(hovering ? Tok.C.accent : Tok.C.textSecondary)
-                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .help("Settings\u{2026}")
-        .onHover { hovering = $0 }
-        .animation(Tok.M.hover, value: hovering)
     }
 }
 
@@ -236,6 +227,45 @@ private struct TabButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .animation(Tok.M.hover, value: hovering)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+/// The gear at the right of the tab strip, built like a hardware key: it
+/// sinks into a lit well while Settings is open and pops back out (returning
+/// to the previous page) when pressed again.
+private struct SettingsButton: View {
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            SoundKit.play(.tabSwitch)
+            action()
+        } label: {
+            Image(systemName: "gearshape.fill")
+                .font(.system(size: 15, weight: .regular))
+                .foregroundStyle(isSelected || hovering ? Tok.C.accent : Tok.C.textSecondary)
+                .frame(width: 34, height: 30)
+                .background(
+                    isSelected ? Tok.C.field : (hovering ? Tok.C.panelFace : .clear),
+                    in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous)
+                )
+                .overlay(alignment: .bottom) {
+                    if isSelected { Rectangle().fill(Tok.C.accent).frame(height: Tok.W.medium) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+                .emboss(Tok.R.panel, inset: isSelected)
+                // Pressed in: a hair lower than its neighbours.
+                .offset(y: isSelected ? 1 : 0)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help(isSelected ? "Close Settings" : "Settings")
+        .onHover { hovering = $0 }
+        .animation(Tok.M.press, value: isSelected)
         .animation(Tok.M.hover, value: hovering)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }

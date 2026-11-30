@@ -63,8 +63,6 @@ final class AppState: ObservableObject, StatusInfoProvider {
     /// Microphone level, 0…1, republished from the audio tap. The meter view
     /// applies its own ballistics on top of this.
     @Published private(set) var level: Double = 0
-    /// True while the chosen hotkey is physically held, for Settings' test light.
-    @Published private(set) var hotkeyHeld = false
 
     /// Seconds since the current recording started; drives the counter.
     @Published private(set) var elapsed: TimeInterval = 0
@@ -128,8 +126,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
         hotkeyManager.onTriggerUp = { [weak self] in self?.handleTriggerUp() }
         hotkeyManager.onArm = { [weak self] in self?.armMicrophone() }
         hotkeyManager.onDisarm = { [weak self] in self?.disarmMicrophone() }
-        hotkeyManager.onKeysHeldChange = { [weak self] held in self?.hotkeyHeld = held }
-        hotkeyManager.setTrigger(settings.hotkeyTrigger)
+        hotkeyManager.setTrigger(settings.hotkey)
 
         // SwiftUI does not observe nested ObservableObjects, so a new
         // transcript or dictionary edit would never redraw the window. Forward
@@ -142,11 +139,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
         }
 
         // Settings that change live components rather than just being read.
-        settings.$modifierKeyCode.combineLatest(settings.$triggerKeyCode)
+        settings.$hotkey
             .dropFirst()
-            .sink { [weak self] modifier, key in
-                self?.hotkeyManager.setTrigger(.init(modifierKeyCode: modifier, triggerKeyCode: key))
-            }
+            .sink { [weak self] trigger in self?.hotkeyManager.setTrigger(trigger) }
             .store(in: &cancellables)
 
         settings.$keepRecordings
@@ -225,10 +220,21 @@ final class AppState: ObservableObject, StatusInfoProvider {
         controller.install(provider: self)
     }
 
-    var hotkeyDescription: String { settings.hotkeyTrigger.displayName }
+    var hotkeyDescription: String { settings.hotkey.displayName }
 
     /// Whether the key listener is running (it needs Input Monitoring).
     var hotkeyInstalled: Bool { hotkeyManager.isInstalled }
+
+    /// Settings' shortcut recorder: the next combination pressed becomes the
+    /// hotkey. Runs through the same key listener, so whatever records works.
+    func recordHotkey(_ done: @escaping (HotkeyManager.RecordResult) -> Void) {
+        hotkeyManager.startRecording { [weak self] result in
+            if case .recorded(let trigger) = result { self?.settings.hotkey = trigger }
+            done(result)
+        }
+    }
+
+    func cancelHotkeyRecording() { hotkeyManager.cancelRecording() }
 
     // MARK: - Bootstrap
 

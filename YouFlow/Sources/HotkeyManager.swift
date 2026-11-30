@@ -4,133 +4,175 @@ import CoreGraphics
 
 /// Global push-to-talk trigger manager.
 ///
-/// Default trigger: hold **Fn/Globe** alone — the simplest possible gesture.
-/// A modifier alone only fires after `holdDelay`, so a quick Fn tap is left
-/// to macOS's own Globe-key action (Emoji & Symbols by default) and only a
-/// deliberate hold dictates. Pairing the modifier with a letter fires at once.
+/// The hotkey is whatever the user records in Settings: one or more modifier
+/// keys (Fn, Control, Option, Shift, Command; a right-hand key means that side
+/// only), optionally plus one more key. Default: hold **Fn/Globe** alone.
 ///
-/// Implementation notes:
-/// - A session-level `CGEventTap` observes `keyDown`, `keyUp`, and
-///   `flagsChanged`. The tap is active (not listen-only) so the chord's Y can be
-///   swallowed — otherwise holding Fn+Y types a literal "y" into whatever text
-///   field is focused. Only the chord's own Y is consumed: plain Y typing and
-///   the Fn flag itself always pass through untouched.
-/// - Fn is NOT modeled as a plain keyDown: it is tracked via `flagsChanged`
-///   events carrying `keyCode == kVK_Function (63)` and the
-///   `.maskSecondaryFn` flag, with explicit edge detection so repeated events
-///   cannot start overlapping sessions.
-/// - The trigger fires exactly once on the DOWN edge (Fn down AND Y down) and
-///   exactly once on the UP edge (either key lifts).
-/// - The trigger is data-driven (`HotkeyTrigger`), so the combination can be
-///   changed later without touching the state machine.
-/// - When Secure Event Input is active, macOS stops delivering events to taps;
-///   the manager simply goes quiet, which is the desired behavior around
-///   password fields.
+/// - Modifiers alone fire after `holdDelay`, so a quick tap stays the system's
+///   (Fn → emoji picker) and typing a shortcut cancels the pending hold.
+/// - With a key, the chord fires at once and that key is swallowed so it
+///   never types into the focused app. Everything else passes through.
+/// - Recording runs through this same event tap, so a combination that could
+///   be recorded is, by construction, one the tap can see.
+/// - When Secure Event Input is active, macOS stops delivering key events to
+///   taps; the manager simply goes quiet around password fields.
 @MainActor
 final class HotkeyManager {
-    /// Describes the push-to-talk combination. Set from Settings.
-    struct Trigger: Equatable {
-        /// The modifier key tracked via `flagsChanged`. Fn/Globe by default:
-        /// it has no system binding of its own when paired with a letter.
-        var modifierKeyCode: Int = kVK_Function
-        /// The letter that completes the chord. `nil` means the modifier is
-        /// the whole trigger — the default: holding Fn alone with no paired key.
-        var triggerKeyCode: Int? = nil
+    /// The push-to-talk combination. Set from Settings.
+    struct Trigger: Equatable, Codable {
+        /// Modifier key codes that must be held. A left-hand code (or Fn)
+        /// accepts either side; a right-hand code requires that side.
+        var modifiers: [Int] = [kVK_Function]
+        /// The key that completes the chord; nil means the modifiers alone.
+        var key: Int?
 
-        /// The event flag the chosen modifier raises (either side of the
-        /// keyboard). Driven off the key code so the two can never disagree.
-        var modifierFlag: CGEventFlags { Self.modifier(modifierKeyCode).flag }
+        static let `default` = Trigger()
 
-        var displayName: String {
-            guard let triggerKeyCode else { return Self.modifierName(modifierKeyCode) }
-            return "\(Self.modifierName(modifierKeyCode)) + \(Self.keyName(triggerKeyCode))"
-        }
+        // MARK: Modifier keys
 
-        /// One choice in Settings → Hold. A plain "Option" answers to either
-        /// Option key; "Right Option" only to the right one, which leaves the
-        /// left one free for typing accents and shortcuts.
-        struct Modifier {
+        struct ModifierKey {
             let code: Int
             let name: String
             let flag: CGEventFlags
-            /// The physical keys that count as this modifier.
-            let keyCodes: [Int]
-            /// Device-dependent flag bit (IOLLEvent.h `NX_DEVICER*KEYMASK`)
-            /// for a one-side choice, nil when either side counts.
-            let sideBit: UInt64?
+            /// Device-dependent bit (IOLLEvent.h `NX_DEVICE*KEYMASK`) for this
+            /// physical key.
+            let deviceBit: UInt64
+            /// Right-hand keys require their own side; left-hand ones and Fn
+            /// accept either side.
+            let rightSide: Bool
+            /// Sort order in the shortcut's name: Fn, Control, Option, Shift, Command.
+            let order: Int
         }
 
-        static let modifierKeys: [Modifier] = [
-            Modifier(code: kVK_Function, name: "Fn / Globe", flag: .maskSecondaryFn,
-                     keyCodes: [kVK_Function], sideBit: nil),
-            Modifier(code: kVK_RightOption, name: "Right Option", flag: .maskAlternate,
-                     keyCodes: [kVK_RightOption], sideBit: 0x40),
-            Modifier(code: kVK_RightCommand, name: "Right Command", flag: .maskCommand,
-                     keyCodes: [kVK_RightCommand], sideBit: 0x10),
-            Modifier(code: kVK_RightControl, name: "Right Control", flag: .maskControl,
-                     keyCodes: [kVK_RightControl], sideBit: 0x2000),
-            Modifier(code: kVK_RightShift, name: "Right Shift", flag: .maskShift,
-                     keyCodes: [kVK_RightShift], sideBit: 0x04),
-            Modifier(code: kVK_Control, name: "Control", flag: .maskControl,
-                     keyCodes: [kVK_Control, kVK_RightControl], sideBit: nil),
-            Modifier(code: kVK_Option, name: "Option", flag: .maskAlternate,
-                     keyCodes: [kVK_Option, kVK_RightOption], sideBit: nil),
-            Modifier(code: kVK_Command, name: "Command", flag: .maskCommand,
-                     keyCodes: [kVK_Command, kVK_RightCommand], sideBit: nil),
-            Modifier(code: kVK_Shift, name: "Shift", flag: .maskShift,
-                     keyCodes: [kVK_Shift, kVK_RightShift], sideBit: nil),
+        static let modifierTable: [ModifierKey] = [
+            ModifierKey(code: kVK_Function, name: "Fn", flag: .maskSecondaryFn, deviceBit: 0, rightSide: false, order: 0),
+            ModifierKey(code: kVK_Control, name: "Control", flag: .maskControl, deviceBit: 0x01, rightSide: false, order: 1),
+            ModifierKey(code: kVK_RightControl, name: "Right Control", flag: .maskControl, deviceBit: 0x2000, rightSide: true, order: 1),
+            ModifierKey(code: kVK_Option, name: "Option", flag: .maskAlternate, deviceBit: 0x20, rightSide: false, order: 2),
+            ModifierKey(code: kVK_RightOption, name: "Right Option", flag: .maskAlternate, deviceBit: 0x40, rightSide: true, order: 2),
+            ModifierKey(code: kVK_Shift, name: "Shift", flag: .maskShift, deviceBit: 0x02, rightSide: false, order: 3),
+            ModifierKey(code: kVK_RightShift, name: "Right Shift", flag: .maskShift, deviceBit: 0x04, rightSide: true, order: 3),
+            ModifierKey(code: kVK_Command, name: "Command", flag: .maskCommand, deviceBit: 0x08, rightSide: false, order: 4),
+            ModifierKey(code: kVK_RightCommand, name: "Right Command", flag: .maskCommand, deviceBit: 0x10, rightSide: true, order: 4),
         ]
 
-        static func modifier(_ code: Int) -> Modifier {
-            modifierKeys.first { $0.code == code } ?? modifierKeys[0]
+        static func modifierKey(_ code: Int) -> ModifierKey? {
+            modifierTable.first { $0.code == code }
         }
 
-        static func modifierName(_ code: Int) -> String { modifier(code).name }
+        /// Is this one modifier held, judging by an event's flags?
+        static func isHeld(_ modifier: ModifierKey, flags: CGEventFlags) -> Bool {
+            modifier.rightSide ? flags.rawValue & modifier.deviceBit != 0 : flags.contains(modifier.flag)
+        }
 
-        /// The keys that can complete a chord, in keyboard order. Codes are
-        /// physical positions (QWERTY names).
-        static let chordKeys: [(code: Int, name: String)] = [
-            (kVK_Space, "Space"),
-            (kVK_ANSI_Q, "Q"), (kVK_ANSI_W, "W"), (kVK_ANSI_E, "E"), (kVK_ANSI_R, "R"),
-            (kVK_ANSI_T, "T"), (kVK_ANSI_Y, "Y"), (kVK_ANSI_U, "U"), (kVK_ANSI_I, "I"),
-            (kVK_ANSI_O, "O"), (kVK_ANSI_P, "P"), (kVK_ANSI_A, "A"), (kVK_ANSI_S, "S"),
-            (kVK_ANSI_D, "D"), (kVK_ANSI_F, "F"), (kVK_ANSI_G, "G"), (kVK_ANSI_H, "H"),
-            (kVK_ANSI_J, "J"), (kVK_ANSI_K, "K"), (kVK_ANSI_L, "L"), (kVK_ANSI_Z, "Z"),
-            (kVK_ANSI_X, "X"), (kVK_ANSI_C, "C"), (kVK_ANSI_V, "V"), (kVK_ANSI_B, "B"),
-            (kVK_ANSI_N, "N"), (kVK_ANSI_M, "M"),
-            (kVK_ANSI_1, "1"), (kVK_ANSI_2, "2"), (kVK_ANSI_3, "3"), (kVK_ANSI_4, "4"),
-            (kVK_ANSI_5, "5"), (kVK_ANSI_6, "6"), (kVK_ANSI_7, "7"), (kVK_ANSI_8, "8"),
-            (kVK_ANSI_9, "9"), (kVK_ANSI_0, "0"),
-            (kVK_F1, "F1"), (kVK_F2, "F2"), (kVK_F3, "F3"), (kVK_F4, "F4"),
-            (kVK_F5, "F5"), (kVK_F6, "F6"), (kVK_F7, "F7"), (kVK_F8, "F8"),
-            (kVK_F9, "F9"), (kVK_F10, "F10"), (kVK_F11, "F11"), (kVK_F12, "F12"),
+        /// Are all of this trigger's modifiers held, judging by an event's flags?
+        func modifiersHeld(flags: CGEventFlags) -> Bool {
+            !modifiers.isEmpty && modifiers.allSatisfy { code in
+                Self.modifierKey(code).map { Self.isHeld($0, flags: flags) } ?? false
+            }
+        }
+
+        // MARK: Names
+
+        var displayName: String {
+            let mods = modifiers.compactMap(Self.modifierKey).sorted { $0.order < $1.order }.map(\.name)
+            return (mods + [key.map(Self.keyName)].compactMap { $0 }).joined(separator: " + ")
+        }
+
+        private static let specialKeyNames: [Int: String] = [
+            kVK_Space: "Space", kVK_Return: "Return", kVK_Tab: "Tab", kVK_Delete: "Delete",
+            kVK_ForwardDelete: "Forward Delete", kVK_Escape: "Escape", kVK_Help: "Help",
+            kVK_Home: "Home", kVK_End: "End", kVK_PageUp: "Page Up", kVK_PageDown: "Page Down",
+            kVK_LeftArrow: "Left Arrow", kVK_RightArrow: "Right Arrow",
+            kVK_UpArrow: "Up Arrow", kVK_DownArrow: "Down Arrow", kVK_ANSI_KeypadEnter: "Enter",
         ]
 
+        private static let functionKeys: [Int: String] = [
+            kVK_F1: "F1", kVK_F2: "F2", kVK_F3: "F3", kVK_F4: "F4", kVK_F5: "F5", kVK_F6: "F6",
+            kVK_F7: "F7", kVK_F8: "F8", kVK_F9: "F9", kVK_F10: "F10", kVK_F11: "F11", kVK_F12: "F12",
+            kVK_F13: "F13", kVK_F14: "F14", kVK_F15: "F15", kVK_F16: "F16", kVK_F17: "F17",
+            kVK_F18: "F18", kVK_F19: "F19", kVK_F20: "F20",
+        ]
+
+        static func isFunctionKey(_ code: Int) -> Bool { functionKeys[code] != nil }
+
+        /// The key's name on the current keyboard layout ("Y", "Space", "F5").
         static func keyName(_ code: Int) -> String {
-            chordKeys.first { $0.code == code }?.name ?? "?"
+            if let name = functionKeys[code] ?? specialKeyNames[code] { return name }
+            if let typed = typedCharacter(code), !typed.isEmpty { return typed.uppercased() }
+            return "Key \(code)"
         }
 
-        /// The chosen modifier is held, judging by an event's flags alone.
-        func modifierHeld(flags: CGEventFlags) -> Bool {
-            let modifier = Self.modifier(modifierKeyCode)
-            if let bit = modifier.sideBit { return flags.rawValue & bit != 0 }
-            return flags.contains(modifier.flag)
+        /// What the key types on the current layout, without modifiers.
+        private static func typedCharacter(_ code: Int) -> String? {
+            guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+                  let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+            let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+            guard let bytes = CFDataGetBytePtr(data) else { return nil }
+            let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+            var deadKeys: UInt32 = 0
+            var length = 0
+            var chars = [UniChar](repeating: 0, count: 4)
+            let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDisplay), 0,
+                                        UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysBit),
+                                        &deadKeys, chars.count, &length, &chars)
+            guard status == noErr, length > 0 else { return nil }
+            let text = String(utf16CodeUnits: chars, count: length)
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
         }
 
-        /// Shift + a letter or digit would swallow every capital you type.
-        static func chordKeys(for modifierCode: Int) -> [(code: Int, name: String)] {
-            let flag = modifier(modifierCode).flag
-            guard flag == .maskShift else { return chordKeys }
-            return chordKeys.filter { $0.name == "Space" || $0.name.hasPrefix("F") && $0.name.count > 1 }
+        // MARK: Settings menus
+
+        /// What Settings → Hold offers. Anything else can be recorded.
+        static let holdChoices: [[Int]] = [
+            [kVK_Function],
+            [kVK_RightOption], [kVK_RightCommand], [kVK_RightControl], [kVK_RightShift],
+            [kVK_Control], [kVK_Option], [kVK_Command], [kVK_Shift],
+            [kVK_Control, kVK_Option], [kVK_Control, kVK_Command], [kVK_Option, kVK_Command],
+            [kVK_Control, kVK_Shift], [kVK_Option, kVK_Shift], [kVK_Command, kVK_Shift],
+            [kVK_Function, kVK_Control], [kVK_Function, kVK_Option],
+            [kVK_Function, kVK_Command], [kVK_Function, kVK_Shift],
+            [], // an F key on its own
+        ]
+
+        /// What Settings → And press offers, in keyboard-ish order.
+        static let keyChoices: [Int] = [kVK_Space, kVK_Return, kVK_Tab, kVK_Escape]
+            + [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+               kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+               kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+               kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z]
+            + [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4, kVK_ANSI_5,
+               kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9, kVK_ANSI_0]
+            + [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6, kVK_F7, kVK_F8, kVK_F9, kVK_F10,
+               kVK_F11, kVK_F12, kVK_F13, kVK_F14, kVK_F15, kVK_F16, kVK_F17, kVK_F18, kVK_F19, kVK_F20]
+            + [kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow]
+
+        /// Same set of keys, any order: [Control, Option] == [Option, Control].
+        static func sameModifiers(_ a: [Int], _ b: [Int]) -> Bool { Set(a) == Set(b) }
+
+        /// The name a Hold choice shows.
+        static func holdName(_ modifiers: [Int]) -> String {
+            modifiers.isEmpty ? "Nothing (F key alone)" : Trigger(modifiers: modifiers).displayName
         }
 
-        /// Is this flagsChanged event the chosen modifier, and is it now down?
-        /// nil when the event is about another key.
-        func modifierState(keyCode: Int, flags: CGEventFlags) -> Bool? {
-            let modifier = Self.modifier(modifierKeyCode)
-            guard modifier.keyCodes.contains(keyCode) else { return nil }
-            return modifierHeld(flags: flags)
+        /// Why this combination can't be a hotkey, or nil when it can.
+        var problem: String? {
+            if modifiers.isEmpty {
+                guard let key else { return "Press a key." }
+                return Self.isFunctionKey(key) ? nil : "A key on its own would stop it from typing. Hold Fn, Control, Option or Command with it, or use an F key."
+            }
+            if let key, !Self.isFunctionKey(key), key != kVK_Space,
+               modifiers.allSatisfy({ Self.modifierKey($0)?.flag == .maskShift }) {
+                return "Shift with that key types a capital. Add Fn, Control, Option or Command."
+            }
+            return nil
         }
+    }
+
+    enum RecordResult {
+        case recorded(Trigger)
+        case rejected(String)
+        case cancelled
     }
 
     private(set) var trigger = Trigger()
@@ -151,15 +193,15 @@ final class HotkeyManager {
     // Every change re-decides whether the hardware poller should run.
     private var isModifierDown = false {
         didSet {
-            // A fresh press: the poller must see the key held again before it
-            // may conclude it was released (see `reconcileWithHardware`).
-            if isModifierDown, !oldValue { modifierSeenHeld = Self.hardwareModifierHeld(trigger) }
+            // A fresh press: the poller must see the keys held again before it
+            // may conclude they were released (see `reconcileWithHardware`).
+            if isModifierDown, !oldValue { modifierSeenHeld = Self.hardwareModifiersHeld(trigger) }
             updatePolling()
         }
     }
     private var isTriggerKeyDown = false {
         didSet {
-            if isTriggerKeyDown, !oldValue, let code = trigger.triggerKeyCode {
+            if isTriggerKeyDown, !oldValue, let code = trigger.key {
                 triggerKeySeenHeld = Self.hardwareKeyHeld(code)
             }
             updatePolling()
@@ -167,7 +209,7 @@ final class HotkeyManager {
     }
     private var isActive = false { didSet { updatePolling() } }
 
-    /// How long a modifier alone must be held before dictation starts. Shorter
+    /// How long modifiers alone must be held before dictation starts. Shorter
     /// than this is a tap and belongs to the system (Fn → emoji picker).
     /// ponytail: fixed delay — the calibration knob if taps start dictating
     /// (raise it) or holds feel sluggish (lower it).
@@ -177,12 +219,79 @@ final class HotkeyManager {
     /// usual Fn flag change.
     static let globeKeyCode: Int64 = 179
 
-    /// Settings' "press to test" light: true while the chosen keys are held.
-    var onKeysHeldChange: ((Bool) -> Void)?
-    private var keysHeld = false {
-        didSet { if keysHeld != oldValue { onKeysHeldChange?(keysHeld) } }
-    }
     private var holdTimer: Timer? { didSet { updatePolling() } }
+
+    // MARK: Recording a new hotkey
+
+    private var recordCompletion: ((RecordResult) -> Void)?
+    /// Every modifier pressed during this attempt, and those still down.
+    private var recordPressed: [Int] = []
+    private var recordHeld: Set<Int> = []
+    /// The key that ended a recording: its key-up must be swallowed too.
+    private var swallowKeyUp: Int64?
+
+    var isRecording: Bool { recordCompletion != nil }
+
+    /// Listens for the next combination instead of dictating. Ends when a key
+    /// is pressed with the modifiers held, when held modifiers are all let go,
+    /// or on Escape (cancelled).
+    func startRecording(_ completion: @escaping (RecordResult) -> Void) {
+        resetChordState()
+        recordPressed = []
+        recordHeld = []
+        recordCompletion = completion
+    }
+
+    func cancelRecording() { finishRecording(.cancelled) }
+
+    private func finishRecording(_ result: RecordResult) {
+        guard let completion = recordCompletion else { return }
+        recordCompletion = nil
+        recordPressed = []
+        recordHeld = []
+        completion(result)
+    }
+
+    private func recorded(_ candidate: Trigger) {
+        if let problem = candidate.problem {
+            finishRecording(.rejected(problem))
+        } else {
+            finishRecording(.recorded(candidate))
+        }
+    }
+
+    /// Returns true to swallow the event.
+    private func handleRecording(event: CGEvent, type: CGEventType, keyCode: Int64) -> Bool {
+        switch type {
+        case .flagsChanged:
+            guard let modifier = Trigger.modifierKey(Int(keyCode)) else { return false }
+            let down = modifier.code == kVK_Function
+                ? event.flags.contains(.maskSecondaryFn)
+                : event.flags.rawValue & modifier.deviceBit != 0
+            if down {
+                recordHeld.insert(modifier.code)
+                if !recordPressed.contains(modifier.code) { recordPressed.append(modifier.code) }
+            } else {
+                recordHeld.remove(modifier.code)
+                if recordHeld.isEmpty, !recordPressed.isEmpty {
+                    recorded(Trigger(modifiers: recordPressed, key: nil))
+                }
+            }
+            return false
+        case .keyDown:
+            guard keyCode != Self.globeKeyCode else { return false }
+            if keyCode == kVK_Escape, recordHeld.isEmpty {
+                finishRecording(.cancelled)
+            } else {
+                swallowKeyUp = keyCode
+                let held = recordPressed.filter { recordHeld.contains($0) }
+                recorded(Trigger(modifiers: held, key: Int(keyCode)))
+            }
+            return true
+        default:
+            return false
+        }
+    }
 
     // MARK: Lost key-up recovery
     //
@@ -197,7 +306,7 @@ final class HotkeyManager {
     /// How often the hardware state is checked while a key is believed down.
     static let hardwarePollInterval: TimeInterval = 0.25
     private var pollTimer: Timer?
-    /// The hardware query reported the key held at least once during this
+    /// The hardware query reported the keys held at least once during this
     /// press. Only then is a "not held" reading trusted, so an API that never
     /// reports the key (unusual hardware/remapping) leaves the poller inert
     /// instead of cutting every dictation short.
@@ -208,7 +317,7 @@ final class HotkeyManager {
     var onTriggerDown: (() -> Void)?
     /// Called on the main thread when the chord breaks (stop dictation).
     var onTriggerUp: (() -> Void)?
-    /// Modifier-alone triggers: the key went down and a hold may follow, so
+    /// Modifier-only triggers: the keys went down and a hold may follow, so
     /// the microphone can start now instead of after `holdDelay`.
     var onArm: (() -> Void)?
     /// The press turned out to be a tap (or the modifier's normal job, like
@@ -304,7 +413,7 @@ final class HotkeyManager {
             manager.handle(event: event, type: type)
         }
 
-        // Swallow only the chord's own Y; everything else passes through.
+        // Swallow only the chord's own key; everything else passes through.
         return consume ? nil : Unmanaged.passUnretained(event)
     }
 
@@ -315,34 +424,41 @@ final class HotkeyManager {
     private func handle(event: CGEvent, type: CGEventType) -> Bool {
         let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
 
+        if type == .keyUp, let pending = swallowKeyUp, pending == keyCode {
+            swallowKeyUp = nil
+            return true
+        }
+        if isRecording { return handleRecording(event: event, type: type, keyCode: keyCode) }
+
         switch type {
         case .flagsChanged:
-            guard let modifierNowDown = trigger.modifierState(keyCode: Int(keyCode), flags: event.flags)
-            else { return false }
-            guard modifierNowDown != isModifierDown else { return false } // ignore duplicate events
-            isModifierDown = modifierNowDown
+            guard !trigger.modifiers.isEmpty else { return false }
+            let held = trigger.modifiersHeld(flags: event.flags)
+            guard held != isModifierDown else { return false } // ignore duplicate events
+            isModifierDown = held
             evaluate()
-            // Never swallow the modifier itself — the system needs it for
-            // everything else the user does with that key.
+            // Never swallow modifiers — the system needs them for everything
+            // else the user does with those keys.
             return false
 
         case .keyDown:
-            // Fn+Delete, Fn+arrows…: the modifier is doing its normal job, so
-            // a pending hold is not a dictation.
-            // The Globe key also sends its own key events (code 179) on some
-            // keyboards; those are the modifier itself, not another key.
-            if trigger.triggerKeyCode == nil, keyCode != Self.globeKeyCode { cancelHold() }
-            guard let triggerKeyCode = trigger.triggerKeyCode, keyCode == triggerKeyCode else { return false }
-            // Only treat the letter as part of the chord when the modifier is
-            // in play. Typing that letter normally passes through untouched.
-            guard isModifierDown || trigger.modifierHeld(flags: event.flags) else { return false }
+            guard keyCode != Self.globeKeyCode else { return false } // the Globe key itself
+            // Fn+Delete, ⌥+letter…: the modifiers are doing their normal job,
+            // so a pending hold is not a dictation.
+            if trigger.key == nil { cancelHold() }
+            guard let key = trigger.key, keyCode == key else { return false }
+            // Only treat the key as part of the chord when the modifiers are
+            // in play. Typing that key normally passes through untouched.
+            guard trigger.modifiers.isEmpty || isModifierDown || trigger.modifiersHeld(flags: event.flags)
+            else { return false }
             guard !isTriggerKeyDown else { return true } // key-repeat: swallow too
+            if !trigger.modifiers.isEmpty, !isModifierDown { isModifierDown = true }
             isTriggerKeyDown = true
             evaluate()
             return true
 
         case .keyUp:
-            guard let triggerKeyCode = trigger.triggerKeyCode, keyCode == triggerKeyCode else { return false }
+            guard let key = trigger.key, keyCode == key else { return false }
             guard isTriggerKeyDown else { return false }
             isTriggerKeyDown = false
             evaluate()
@@ -354,13 +470,19 @@ final class HotkeyManager {
         }
     }
 
+    /// Is the whole chord down right now?
+    private var chordDown: Bool {
+        guard trigger.key != nil else { return isModifierDown }
+        return isTriggerKeyDown && (trigger.modifiers.isEmpty || isModifierDown)
+    }
+
     /// Recomputes chord state and fires edge callbacks exactly once per transition.
     private func evaluate() {
-        let chordDown = trigger.triggerKeyCode == nil ? isModifierDown : (isModifierDown && isTriggerKeyDown)
+        let down = chordDown
 
-        // A modifier alone arms a timer instead of firing: released before it
+        // Modifiers alone arm a timer instead of firing: released before it
         // elapses, the press was a tap and nothing fires at all.
-        if trigger.triggerKeyCode == nil, chordDown, !isActive {
+        if trigger.key == nil, down, !isActive {
             guard holdTimer == nil else { return }
             let timer = Timer(timeInterval: Self.holdDelay, repeats: false) { [weak self] _ in
                 MainActor.assumeIsolated {
@@ -381,7 +503,7 @@ final class HotkeyManager {
         }
 
         cancelHold()
-        setActive(chordDown)
+        setActive(down)
     }
 
     private func cancelHold() {
@@ -420,7 +542,6 @@ final class HotkeyManager {
     /// Runs the poller exactly while some key is believed down or a hold is
     /// pending; stops it otherwise. Idempotent.
     private func updatePolling() {
-        keysHeld = trigger.triggerKeyCode == nil ? isModifierDown : (isModifierDown && isTriggerKeyDown)
         let needed = isModifierDown || isTriggerKeyDown || isActive || holdTimer != nil
         if needed, pollTimer == nil {
             let timer = Timer(timeInterval: Self.hardwarePollInterval, repeats: true) { [weak self] _ in
@@ -438,12 +559,11 @@ final class HotkeyManager {
     /// replays any release the tap missed through `evaluate()` — the same
     /// path as a real key-up, so a recording is transcribed, not dropped, and
     /// a pending hold ends in `onDisarm`. `setActive`/`cancelHold` guard their
-    /// own edges, so a real key-up arriving later is a no-op (the flag is
-    /// already false and `handle` ignores it as a duplicate).
+    /// own edges, so a real key-up arriving later is a no-op.
     private func reconcileWithHardware() {
         var released = false
         if isModifierDown {
-            if Self.hardwareModifierHeld(trigger) {
+            if Self.hardwareModifiersHeld(trigger) {
                 modifierSeenHeld = true
             } else if modifierSeenHeld {
                 Log.hotkey.warning("Modifier release missed by the event tap — synthesizing it")
@@ -451,7 +571,7 @@ final class HotkeyManager {
                 released = true
             }
         }
-        if isTriggerKeyDown, let code = trigger.triggerKeyCode {
+        if isTriggerKeyDown, let code = trigger.key {
             if Self.hardwareKeyHeld(code) {
                 triggerKeySeenHeld = true
             } else if triggerKeySeenHeld {
@@ -465,16 +585,19 @@ final class HotkeyManager {
 
     /// The two state tables a key can show up in: the session's combined view
     /// and the raw HID one (upstream of every tap, so it still sees the chord
-    /// letter we swallow). Held in either counts as held — a false "held"
-    /// only delays recovery, a false "released" would cut a dictation short.
+    /// key we swallow). Held in either counts as held — a false "held" only
+    /// delays recovery, a false "released" would cut a dictation short.
     private static let stateSources: [CGEventSourceStateID] = [.combinedSessionState, .hidSystemState]
 
-    private static func hardwareModifierHeld(_ trigger: Trigger) -> Bool {
-        let modifier = Trigger.modifier(trigger.modifierKeyCode)
-        return stateSources.contains { source in
-            let flags = CGEventSource.flagsState(source)
-            let flagHeld = modifier.sideBit.map { flags.rawValue & $0 != 0 } ?? flags.contains(modifier.flag)
-            return flagHeld || modifier.keyCodes.contains { CGEventSource.keyState(source, key: CGKeyCode($0)) }
+    /// Side-blind on purpose: the state tables don't reliably carry the
+    /// left/right bits, and a false "held" only delays recovery.
+    private static func hardwareModifiersHeld(_ trigger: Trigger) -> Bool {
+        trigger.modifiers.compactMap(Trigger.modifierKey).allSatisfy { modifier in
+            let codes = Trigger.modifierTable.filter { $0.flag == modifier.flag }.map(\.code)
+            return stateSources.contains { source in
+                CGEventSource.flagsState(source).contains(modifier.flag)
+                    || codes.contains { CGEventSource.keyState(source, key: CGKeyCode($0)) }
+            }
         }
     }
 
@@ -589,98 +712,141 @@ extension HotkeyManager {
         manager.onArm = { log.append("arm") }
         manager.onDisarm = { log.append("disarm") }
 
-        func flags(_ code: Int, down: Bool, raw: UInt64) {
+        let ctrl = CGEventFlags.maskControl.rawValue, alt = CGEventFlags.maskAlternate.rawValue
+        let cmd = CGEventFlags.maskCommand.rawValue, shift = CGEventFlags.maskShift.rawValue
+        let fn = CGEventFlags.maskSecondaryFn.rawValue
+
+        @discardableResult
+        func flags(_ code: Int, _ raw: UInt64) -> Bool {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: true)!
             event.type = .flagsChanged
-            event.flags = CGEventFlags(rawValue: down ? raw : 0x100)
-            _ = manager.handle(event: event, type: .flagsChanged)
+            event.flags = CGEventFlags(rawValue: raw | 0x100)
+            return manager.handle(event: event, type: .flagsChanged)
         }
         @discardableResult
-        func key(_ code: Int, down: Bool, raw: UInt64 = 0x100) -> Bool {
+        func key(_ code: Int, down: Bool, _ raw: UInt64 = 0) -> Bool {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)!
-            event.flags = CGEventFlags(rawValue: raw)
+            event.flags = CGEventFlags(rawValue: raw | 0x100)
             return manager.handle(event: event, type: down ? .keyDown : .keyUp)
         }
         func wait(_ ms: UInt64) async { try? await Task.sleep(nanoseconds: ms * 1_000_000) }
         func expect(_ name: String, _ want: [String]) {
             if log != want { failures.append("\(name): got \(log), want \(want)") }
-            log.removeAll()
             manager.resetChordState()
             log.removeAll()
         }
-        let alt = CGEventFlags.maskAlternate.rawValue, cmd = CGEventFlags.maskCommand.rawValue
-        let fn = CGEventFlags.maskSecondaryFn.rawValue, shift = CGEventFlags.maskShift.rawValue
+        func use(_ trigger: Trigger) { manager.setTrigger(trigger) }
 
-        // Right Option held alone: arms, fires after the hold delay, stops on release.
-        manager.setTrigger(.init(modifierKeyCode: kVK_RightOption, triggerKeyCode: nil))
-        flags(kVK_RightOption, down: true, raw: alt | 0x40); await wait(400)
-        flags(kVK_RightOption, down: false, raw: 0)
-        expect("right option hold", ["arm", "down", "up"])
-
-        // Left Option must not trigger a Right Option hotkey.
-        flags(kVK_Option, down: true, raw: alt | 0x20); await wait(400)
-        flags(kVK_Option, down: false, raw: 0)
-        expect("left option ignored", [])
-
-        // Plain "Option" answers to the right-hand key too (was left only).
-        manager.setTrigger(.init(modifierKeyCode: kVK_Option, triggerKeyCode: nil))
-        flags(kVK_RightOption, down: true, raw: alt | 0x40); await wait(400)
-        flags(kVK_RightOption, down: false, raw: 0)
-        expect("either option", ["arm", "down", "up"])
-
-        // A quick tap is not a dictation.
-        flags(kVK_Option, down: true, raw: alt | 0x20); await wait(100)
-        flags(kVK_Option, down: false, raw: 0); await wait(300)
-        expect("tap", ["arm", "disarm"])
-
-        // Fn hold survives the Globe key's own key-down (code 179).
-        manager.setTrigger(.init(modifierKeyCode: kVK_Function, triggerKeyCode: nil))
-        flags(kVK_Function, down: true, raw: fn)
-        key(Int(globeKeyCode), down: true, raw: fn); await wait(400)
-        flags(kVK_Function, down: false, raw: 0)
+        // Fn alone: hold fires after the delay, release stops.
+        use(.default)
+        flags(kVK_Function, fn); await wait(400); flags(kVK_Function, 0)
+        expect("fn hold", ["arm", "down", "up"])
+        // Quick tap: nothing.
+        flags(kVK_Function, fn); await wait(100); flags(kVK_Function, 0); await wait(300)
+        expect("fn tap", ["arm", "disarm"])
+        // Globe key's own key event doesn't cancel the hold.
+        flags(kVK_Function, fn); key(Int(globeKeyCode), down: true, fn); await wait(400); flags(kVK_Function, 0)
         expect("fn + globe event", ["arm", "down", "up"])
-
-        // Fn + Delete is Fn's own job: no dictation.
-        flags(kVK_Function, down: true, raw: fn)
-        key(kVK_Delete, down: true, raw: fn); await wait(400)
-        flags(kVK_Function, down: false, raw: 0)
+        // Fn + Delete is Fn's own job.
+        flags(kVK_Function, fn); key(kVK_Delete, down: true, fn); await wait(400); flags(kVK_Function, 0)
         expect("fn + delete", ["arm", "disarm"])
 
-        // Right Command + Space chord: fires at once, Space swallowed, stops on release.
-        manager.setTrigger(.init(modifierKeyCode: kVK_RightCommand, triggerKeyCode: kVK_Space))
-        flags(kVK_RightCommand, down: true, raw: cmd | 0x10)
-        let swallowed = key(kVK_Space, down: true, raw: cmd | 0x10)
-        key(kVK_Space, down: false, raw: cmd | 0x10)
-        flags(kVK_RightCommand, down: false, raw: 0)
-        if !swallowed { failures.append("chord key not swallowed") }
-        expect("right command + space", ["down", "up"])
+        // Fn + Space chord, held 1 s: fires at once, Space swallowed, stops on release.
+        use(Trigger(modifiers: [kVK_Function], key: kVK_Space))
+        flags(kVK_Function, fn)
+        if !key(kVK_Space, down: true, fn) { failures.append("fn+space: space not swallowed") }
+        key(kVK_Space, down: true, fn) // key repeat
+        await wait(1000)
+        key(kVK_Space, down: false, fn); flags(kVK_Function, 0)
+        expect("fn + space hold", ["down", "up"])
+        // Plain Space still types.
+        if key(kVK_Space, down: true) { failures.append("plain space swallowed") }
+        key(kVK_Space, down: false)
+        expect("plain space", [])
 
-        // Left Command + Space (Spotlight) is left alone.
-        flags(kVK_Command, down: true, raw: cmd | 0x08)
-        let passed = !key(kVK_Space, down: true, raw: cmd | 0x08)
-        key(kVK_Space, down: false, raw: cmd | 0x08)
-        flags(kVK_Command, down: false, raw: 0)
-        if !passed { failures.append("left command + space was swallowed") }
-        expect("spotlight untouched", [])
+        // Control + Option together (two modifiers, no key).
+        use(Trigger(modifiers: [kVK_Control, kVK_Option], key: nil))
+        flags(kVK_Control, ctrl | 0x01); flags(kVK_Option, ctrl | 0x01 | alt | 0x20); await wait(400)
+        flags(kVK_Option, ctrl | 0x01); flags(kVK_Control, 0)
+        expect("control + option", ["arm", "down", "up"])
+        // Control alone does nothing.
+        flags(kVK_Control, ctrl | 0x01); await wait(400); flags(kVK_Control, 0)
+        expect("control alone ignored", [])
 
-        // Control + F5 chord.
-        manager.setTrigger(.init(modifierKeyCode: kVK_Control, triggerKeyCode: kVK_F5))
-        flags(kVK_RightControl, down: true, raw: CGEventFlags.maskControl.rawValue | 0x2000)
-        key(kVK_F5, down: true, raw: CGEventFlags.maskControl.rawValue)
-        key(kVK_F5, down: false, raw: CGEventFlags.maskControl.rawValue)
-        expect("control + f5", ["down", "up"])
+        // Command + Shift + D.
+        use(Trigger(modifiers: [kVK_Command, kVK_Shift], key: kVK_ANSI_D))
+        flags(kVK_Command, cmd | 0x08); flags(kVK_Shift, cmd | 0x08 | shift | 0x02)
+        key(kVK_ANSI_D, down: true, cmd | shift); await wait(300)
+        key(kVK_ANSI_D, down: false, cmd | shift); flags(kVK_Shift, cmd | 0x08); flags(kVK_Command, 0)
+        expect("command + shift + d", ["down", "up"])
+        // Command + D alone (a different shortcut) passes through.
+        flags(kVK_Command, cmd | 0x08)
+        if key(kVK_ANSI_D, down: true, cmd) { failures.append("command+d swallowed") }
+        key(kVK_ANSI_D, down: false, cmd); flags(kVK_Command, 0)
+        expect("command + d untouched", [])
 
-        // Shift alone: typing a capital letter is not a dictation.
-        manager.setTrigger(.init(modifierKeyCode: kVK_Shift, triggerKeyCode: nil))
-        flags(kVK_Shift, down: true, raw: shift | 0x02)
-        key(kVK_ANSI_A, down: true, raw: shift); await wait(400)
-        flags(kVK_Shift, down: false, raw: 0)
-        expect("shift + letter", ["arm", "disarm"])
-        if Trigger.chordKeys(for: kVK_Shift).contains(where: { $0.code == kVK_ANSI_A }) {
-            failures.append("Shift + letter offered as a chord")
+        // Right Option alone; left Option ignored; Option (left) accepts the right key.
+        use(Trigger(modifiers: [kVK_RightOption], key: nil))
+        flags(kVK_RightOption, alt | 0x40); await wait(400); flags(kVK_RightOption, 0)
+        expect("right option", ["arm", "down", "up"])
+        flags(kVK_Option, alt | 0x20); await wait(400); flags(kVK_Option, 0)
+        expect("left option ignored", [])
+        use(Trigger(modifiers: [kVK_Option], key: nil))
+        flags(kVK_RightOption, alt | 0x40); await wait(400); flags(kVK_RightOption, 0)
+        expect("option either side", ["arm", "down", "up"])
+
+        // F5 on its own.
+        use(Trigger(modifiers: [], key: kVK_F5))
+        if !key(kVK_F5, down: true) { failures.append("f5 not swallowed") }
+        await wait(300); key(kVK_F5, down: false)
+        expect("f5 alone", ["down", "up"])
+
+        // Recording: Control + Option + Space.
+        var result: RecordResult?
+        manager.startRecording { result = $0 }
+        flags(kVK_Control, ctrl | 0x01); flags(kVK_Option, ctrl | 0x01 | alt | 0x20)
+        let ate = key(kVK_Space, down: true, ctrl | alt)
+        let ateUp = key(kVK_Space, down: false, ctrl | alt)
+        flags(kVK_Option, ctrl | 0x01); flags(kVK_Control, 0)
+        if case .recorded(let t)? = result, t.modifiers == [kVK_Control, kVK_Option], t.key == kVK_Space, ate, ateUp {
+            if t.displayName != "Control + Option + Space" { failures.append("name: \(t.displayName)") }
+        } else { failures.append("record ⌃⌥Space: \(String(describing: result))") }
+        expect("no dictation while recording", [])
+
+        // Recording: Fn alone (press and release).
+        result = nil
+        manager.startRecording { result = $0 }
+        flags(kVK_Function, fn); flags(kVK_Function, 0)
+        if case .recorded(let t)? = result, t == .default {} else { failures.append("record fn: \(String(describing: result))") }
+
+        // Recording: Right Command alone.
+        result = nil
+        manager.startRecording { result = $0 }
+        flags(kVK_RightCommand, cmd | 0x10); flags(kVK_RightCommand, 0)
+        if case .recorded(let t)? = result, t.modifiers == [kVK_RightCommand], t.key == nil {
+            if t.displayName != "Right Command" { failures.append("name: \(t.displayName)") }
+        } else { failures.append("record right command: \(String(describing: result))") }
+
+        // Recording: a plain letter is refused; Escape cancels.
+        result = nil
+        manager.startRecording { result = $0 }
+        key(kVK_ANSI_A, down: true); key(kVK_ANSI_A, down: false)
+        if case .rejected? = result {} else { failures.append("plain letter accepted") }
+        result = nil
+        manager.startRecording { result = $0 }
+        key(kVK_Escape, down: true); key(kVK_Escape, down: false)
+        if case .cancelled? = result {} else { failures.append("escape didn't cancel") }
+        // Shift + letter refused.
+        result = nil
+        manager.startRecording { result = $0 }
+        flags(kVK_Shift, shift | 0x02); key(kVK_ANSI_A, down: true, shift); key(kVK_ANSI_A, down: false, shift); flags(kVK_Shift, 0)
+        if case .rejected? = result {} else { failures.append("shift+letter accepted") }
+
+        // Old settings migrate.
+        if Trigger(modifiers: [kVK_Function], key: kVK_ANSI_Y).displayName != "Fn + Y" {
+            failures.append("fn+y name: \(Trigger(modifiers: [kVK_Function], key: kVK_ANSI_Y).displayName)")
         }
 
-        if CGEventFlags(rawValue: 0x40).contains(.maskAlternate) { failures.append("side bit overlaps flag") }
         for failure in failures { print("HOTKEY FAIL: \(failure)") }
         print(failures.isEmpty ? "HOTKEY SELFTEST OK" : "HOTKEY SELFTEST: \(failures.count) failed")
         return failures.isEmpty
