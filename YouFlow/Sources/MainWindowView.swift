@@ -185,7 +185,6 @@ private struct TabStrip: View {
                     }
                 }
             }
-            .padding(.trailing, -Tok.S.s12)
         }
         .padding(.horizontal, Tok.S.s12)
         .frame(height: Tok.L.tabStripHeight)
