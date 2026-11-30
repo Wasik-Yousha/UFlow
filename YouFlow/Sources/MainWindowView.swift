@@ -152,6 +152,8 @@ private struct SpeakerLayer: View {
 
 private struct TabStrip: View {
     @Binding var selection: MainWindowView.Tab
+    /// Where the gear goes back to when it's pressed a second time.
+    @State private var beforeSettings: MainWindowView.Tab = .transcriptions
 
     var body: some View {
         HStack(spacing: Tok.S.s8) {
@@ -173,7 +175,14 @@ private struct TabStrip: View {
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Tok.C.accent)
                 SettingsButton(isSelected: selection == .settings) {
-                    withAnimation(Tok.M.tab) { selection = .settings }
+                    withAnimation(Tok.M.tab) {
+                        if selection == .settings {
+                            selection = beforeSettings
+                        } else {
+                            beforeSettings = selection
+                            selection = .settings
+                        }
+                    }
                 }
             }
             .padding(.trailing, -Tok.S.s12)
@@ -224,7 +233,9 @@ private struct TabButton: View {
     }
 }
 
-/// The gear at the right of the tab strip: shows the Settings page.
+/// The gear at the right of the tab strip, built like a hardware key: it
+/// sinks into a lit well while Settings is open and pops back out (returning
+/// to the previous page) when pressed again.
 private struct SettingsButton: View {
     let isSelected: Bool
     let action: () -> Void
@@ -236,14 +247,27 @@ private struct SettingsButton: View {
             action()
         } label: {
             Image(systemName: "gearshape.fill")
-                .font(.system(size: 16, weight: .regular))
+                .font(.system(size: 15, weight: .regular))
                 .foregroundStyle(isSelected || hovering ? Tok.C.accent : Tok.C.textSecondary)
-                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
+                .frame(width: 34, height: 30)
+                .background(
+                    isSelected ? Tok.C.field : (hovering ? Tok.C.panelFace : .clear),
+                    in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous)
+                )
+                .overlay(alignment: .bottom) {
+                    if isSelected { Rectangle().fill(Tok.C.accent).frame(height: Tok.W.medium) }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+                .emboss(Tok.R.panel, inset: isSelected)
+                // Pressed in: a hair lower than its neighbours.
+                .offset(y: isSelected ? 1 : 0)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .help("Settings")
+        .help(isSelected ? "Close Settings" : "Settings")
         .onHover { hovering = $0 }
+        .animation(Tok.M.press, value: isSelected)
         .animation(Tok.M.hover, value: hovering)
+        .accessibilityAddTraits(isSelected ? [.isSelected] : [])
     }
 }
