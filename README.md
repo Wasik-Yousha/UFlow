@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/ins
 
 Settings → Shortcut: hold Fn, Right Option, Right Command, Control + Option and more, plus Space, any letter, number, F1–F20 or an arrow. Anything not listed: **Record a shortcut…** and press it. Keyboards without an Fn key work.
 
-Settings is now a tab in the main window, with only the everyday choices showing (shortcut, language, clean-up, sounds, open at login); the rest is under **More settings**.
+Settings now opens inside the main window (the gear at the right of the tabs), with only the everyday choices showing (shortcut, language, clean-up, sounds, open at login); the rest is under **More settings**.
 
 ## New in 1.5: voice notes, voice shortcuts, and it knows where you're typing
 
@@ -123,9 +123,9 @@ Hold `Fn` anywhere. A small recorder bar appears at the bottom of the screen:
 
 Say your thing. Let go of `Fn`. The bar goes away and your words get typed into whatever you were using — the email, the terminal, the text field. Not the clipboard. Where the cursor actually was.
 
-That's the default: hold `Fn` alone. To change it, open the **Settings** tab → Shortcut. **Hold** has Fn, Right Option, Right Command, Control, Option, Command, Shift and two-key pairs like Control + Option; **And press** adds Space, a letter, a number, F1–F20 or an arrow. Anything else: **Record a shortcut…** and press it. With a second key you can also choose tap-to-toggle.
+That's the default: hold `Fn` alone. To change it, click the gear at the right of the tabs → Shortcut. **Hold** has Fn, Right Option, Right Command, Control, Option, Command, Shift and two-key pairs like Control + Option; **And press** adds Space, a letter, a number, F1–F20 or an arrow. Anything else: **Record a shortcut…** and press it. With a second key you can also choose tap-to-toggle.
 
-**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac. Choose **Right Option** under Hold in the Settings tab.
+**Keyboard without an Fn key?** Most non-Apple keyboards don't send Fn to the Mac. Choose **Right Option** under Hold in Settings (the gear).
 
 If you'd rather see what you're doing, there's a window with the RECORD and STOP keys, and everything you've dictated:
 

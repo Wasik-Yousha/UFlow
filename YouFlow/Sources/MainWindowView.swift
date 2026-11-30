@@ -155,7 +155,8 @@ private struct TabStrip: View {
 
     var body: some View {
         HStack(spacing: Tok.S.s8) {
-            ForEach(MainWindowView.Tab.allCases) { tab in
+            // Settings opens from the gear on the right, not a tab of its own.
+            ForEach(MainWindowView.Tab.allCases.filter { $0 != .settings }) { tab in
                 TabButton(tab: tab, isSelected: selection == tab) {
                     guard selection != tab else { return }
                     withAnimation(Tok.M.tab) { selection = tab }
@@ -171,6 +172,9 @@ private struct TabStrip: View {
                 Image(systemName: "waveform")
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(Tok.C.accent)
+                SettingsButton(isSelected: selection == .settings) {
+                    withAnimation(Tok.M.tab) { selection = .settings }
+                }
             }
             .padding(.trailing, -Tok.S.s12)
         }
@@ -217,5 +221,29 @@ private struct TabButton: View {
         .onHover { hovering = $0 }
         .animation(Tok.M.hover, value: hovering)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+/// The gear at the right of the tab strip: shows the Settings page.
+private struct SettingsButton: View {
+    let isSelected: Bool
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button {
+            SoundKit.play(.tabSwitch)
+            action()
+        } label: {
+            Image(systemName: "gearshape.fill")
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(isSelected || hovering ? Tok.C.accent : Tok.C.textSecondary)
+                .frame(width: Tok.L.searchHeight, height: Tok.L.searchHeight)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .help("Settings")
+        .onHover { hovering = $0 }
+        .animation(Tok.M.hover, value: hovering)
     }
 }
