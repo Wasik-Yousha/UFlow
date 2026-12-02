@@ -424,6 +424,7 @@ final class InAppUpdater: ObservableObject {
 
     func install(_ release: UpdateChecker.Release) {
         guard !phase.isBusy else { return }
+        Self.removeLeftovers()
         phase = .downloading(0)
         Task {
             do {
@@ -440,6 +441,21 @@ final class InAppUpdater: ObservableObject {
                 phase = .failed("Couldn't update in place, so the installer opened in Terminal.")
                 UpdateInstaller.install(fallback: release.page)
             }
+        }
+    }
+
+    /// Earlier attempts' folders (and any image still mounted in them):
+    /// a failed try leaves its download behind.
+    nonisolated static func removeLeftovers() {
+        let fm = FileManager.default
+        let temp = fm.temporaryDirectory
+        for name in (try? fm.contentsOfDirectory(atPath: temp.path)) ?? [] where name.hasPrefix("UFlowUpdate-") {
+            let folder = temp.appendingPathComponent(name)
+            let mount = folder.appendingPathComponent("mnt")
+            if fm.fileExists(atPath: mount.appendingPathComponent("UFlow.app").path) {
+                _ = try? shell("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+            }
+            try? fm.removeItem(at: folder)
         }
     }
 
@@ -474,8 +490,12 @@ final class InAppUpdater: ObservableObject {
         try fm.createDirectory(at: mount, withIntermediateDirectories: true)
         try Self.shell("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path])
         let staged = work.appendingPathComponent("UFlow.app")
-        defer { _ = try? Self.shell("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
-        try Self.shell("/usr/bin/ditto", [mount.appendingPathComponent("UFlow.app").path, staged.path])
+        // Detach right after copying: a `defer` would never run, because the
+        // app quits before this function returns.
+        let copied = Result { try Self.shell("/usr/bin/ditto", [mount.appendingPathComponent("UFlow.app").path, staged.path]) }
+        _ = try? Self.shell("/usr/bin/hdiutil", ["detach", mount.path, "-force"])
+        try? fm.removeItem(at: dmg)
+        _ = try copied.get()
 
         // 4. Same publisher as this copy, and the version we expect.
         let me = Bundle.main.bundleURL
@@ -519,7 +539,7 @@ final class InAppUpdater: ObservableObject {
     /// Runs a tool; returns its stdout and stderr together (codesign prints
     /// the requirement on one and its notes on the other).
     @discardableResult
-    private static func shell(_ tool: String, _ args: [String]) throws -> String {
+    nonisolated private static func shell(_ tool: String, _ args: [String]) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = args
