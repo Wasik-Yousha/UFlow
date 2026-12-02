@@ -708,20 +708,50 @@ final class LocalLLM: @unchecked Sendable {
 /// One cancellable file download with progress. URLSession's async
 /// `download` reports no progress, so this is the delegate form wrapped in a
 /// continuation (as `WhisperEngine`'s, plus cancel).
+///
+/// The models are 3–7 GB: a dropped connection resumes from where it
+/// stopped (up to `maxAttempts` tries) instead of starting over.
 private final class LLMDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let progress: (@Sendable (Double) -> Void)?
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
     private var task: URLSessionDownloadTask?
     private var cancelled = false
+    private var resumeData: Data?
+
+    private static let maxAttempts = 8
 
     init(progress: (@Sendable (Double) -> Void)?) { self.progress = progress }
 
     func run(_ url: URL) async throws -> URL {
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        var attempt = 1
+        while true {
+            do {
+                return try await once(url)
+            } catch {
+                let nsError = error as NSError
+                let wasCancelled = lock.withLock { cancelled }
+                guard !wasCancelled, !(error is CancellationError), nsError.domain == NSURLErrorDomain,
+                      ![NSURLErrorBadURL, NSURLErrorUnsupportedURL, NSURLErrorCannotCreateFile,
+                        NSURLErrorCannotWriteToFile].contains(nsError.code) else { throw error }
+                guard attempt < Self.maxAttempts else {
+                    throw LocalLLMError.downloadFailed("no internet connection — try again when you're back online")
+                }
+                Log.app.warning("Clean-up model download interrupted (attempt \(attempt, privacy: .public)): \(error.localizedDescription, privacy: .public) — \(self.resumeData != nil ? "resuming" : "retrying", privacy: .public)")
+                try await Task.sleep(for: .seconds(min(2 * attempt, 15)))
+                attempt += 1
+            }
+        }
+    }
+
+    private func once(_ url: URL) async throws -> URL {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 60 // a stall, not the whole download
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { continuation in
-            let task = session.downloadTask(with: url)
+            let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+            resumeData = nil
             let start = lock.withLock {
                 self.continuation = continuation
                 self.task = task
@@ -766,7 +796,24 @@ private final class LLMDownload: NSObject, URLSessionDownloadDelegate, @unchecke
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
+        resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         let wasCancelled = lock.withLock { cancelled }
         finish(.failure(wasCancelled ? CancellationError() : error))
     }
 }
+
+#if DEBUG
+extension DownloadTest {
+    static func cleanup(_ url: URL) async -> String {
+        do {
+            let file = try await LLMDownload(progress: nil).run(url)
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? -1
+            let sum = (try? WhisperEngine.sha256(of: file)) ?? "?"
+            try? FileManager.default.removeItem(at: file)
+            return "OK \(size) \(sum)"
+        } catch {
+            return "ERROR \(error.localizedDescription)"
+        }
+    }
+}
+#endif

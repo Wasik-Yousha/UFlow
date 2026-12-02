@@ -375,7 +375,12 @@ private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchec
                 return try await once(url)
             } catch {
                 let resumable = resumeData != nil
-                guard attempt < Self.maxAttempts, !(error is CancellationError), Self.isTransient(error) else { throw error }
+                guard !(error is CancellationError), Self.isTransient(error) else { throw error }
+                guard attempt < Self.maxAttempts else {
+                    // Out of retries on a network error: say so plainly; the
+                    // app resumes the download once the Mac is back online.
+                    throw SpeechEngineError.offline
+                }
                 Log.speech.warning("Model download interrupted (attempt \(attempt, privacy: .public)): \(error.localizedDescription, privacy: .public) — \(resumable ? "resuming" : "retrying", privacy: .public)")
                 try await Task.sleep(for: .seconds(min(2 * attempt, 15)))
                 attempt += 1
@@ -387,7 +392,10 @@ private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchec
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = Self.stallTimeout
         config.timeoutIntervalForResource = 6 * 60 * 60
-        config.waitsForConnectivity = true
+        // Fail fast when offline instead of waiting silently (with a 6 h
+        // resource timeout that looked like a download stuck at 0%); the
+        // retries above and the app's reconnect watcher cover the rest.
+        config.waitsForConnectivity = false
         let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { continuation in
@@ -773,3 +781,21 @@ final class FlexEngine: BanglaRecognizer, @unchecked Sendable {
 enum MemoryTier {
     static let isSmall = ProcessInfo.processInfo.physicalMemory < 15 * 1_073_741_824
 }
+
+#if DEBUG
+/// `--download-test <url>`: one model download through `ModelDownload`, for
+/// checking resume-after-drop against a local server. Prints the file's size.
+enum DownloadTest {
+    static func bangla(_ url: URL) async -> String {
+        do {
+            let file = try await ModelDownload(progress: nil).run(url)
+            let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? -1
+            let sum = (try? WhisperEngine.sha256(of: file)) ?? "?"
+            try? FileManager.default.removeItem(at: file)
+            return "OK \(size) \(sum)"
+        } catch {
+            return "ERROR \(error.localizedDescription)"
+        }
+    }
+}
+#endif

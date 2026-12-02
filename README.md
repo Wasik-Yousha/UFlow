@@ -13,13 +13,21 @@ Hold Fn,   talk,   let go to STOP. The text lands where your cursor was, instant
 
 **Fast.** The model runs on your Mac, not on somebody's GPU in Virginia. English is transcribed while you're still talking, so the text is already waiting when you stop. No upload, no queue, no spinner.
 
-**[Download UFlow 1.5.1](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
+**[Download UFlow 1.5.2](https://github.com/Wasik-Yousha/UFlow/releases/latest)** · macOS 14+ · Apple Silicon (M1 and later) · your voice never leaves the machine
 
 Install in one line — paste into Terminal:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash
 ```
+
+## New in 1.5.2: smoother on every Mac
+
+- **Mac mini, Mac Studio, Mac Pro:** with no microphone plugged in, UFlow says so and shows the current input in the menu bar, instead of "input format is unavailable".
+- **You'll know when there's an update.** UFlow checks every few hours and after your Mac wakes. A new version shows as an orange dot on the menu bar icon, a "ready" strip in the main window and one notification, each with **Install**.
+- **Updates install themselves.** Install runs the installer in Terminal, so macOS no longer refuses the new version ("UFlow Not Opened").
+- **Downloads survive a bad connection.** The Bangla model and the clean-up model resume where they stopped after a drop. With no internet, UFlow says so and continues the Bangla download by itself once you're back online.
+- **macOS 14 and 15:** if macOS hasn't downloaded its on-device English yet, UFlow tells you how (turn on Dictation once) instead of "not supported".
 
 ## New in 1.5.1: many more hotkeys
 
@@ -201,7 +209,7 @@ Two things happen after that no agent can do on your behalf, because they're OS 
 
 Once granted, UFlow runs as a background menu-bar app with no Dock icon, and **hold `Fn` to talk** is the default hotkey — nothing else to set up.
 
-If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.5.1](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
+If you'd rather use the download button: grab the `.dmg` from [Download UFlow 1.5.2](https://github.com/Wasik-Yousha/UFlow/releases/latest) , drag UFlow to Applications, try to open it, get refused, Click Done.
 
 ⚠️ Not "Move to Trash" — Apple styles the destructive button green and makes it the visually obvious one.
 
@@ -229,7 +237,7 @@ cd ~/Downloads
 shasum -a 256 -c <(curl -fsSL https://github.com/Wasik-Yousha/UFlow/releases/latest/download/SHA256SUMS)
 ```
 
-`UFlow-1.5.1.dmg: OK` means the file you have is byte-for-byte the one that was built here.
+`UFlow-1.5.2.dmg: OK` means the file you have is byte-for-byte the one that was built here.
 It confirms the download arrived intact — it is not a signature, and it is not a substitute
 for notarization. If it ever says `FAILED`, don't install it.
 

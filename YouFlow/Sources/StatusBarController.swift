@@ -62,19 +62,68 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     /// Updates the glyph to reflect the current state without rebuilding UI.
-    func refreshIcon(isRecording: Bool, isError: Bool) {
+    func refreshIcon(isRecording: Bool, isError: Bool, updateWaiting: Bool = false) {
         let symbol: String
         switch (isRecording, isError) {
         case (true, _): symbol = "mic.fill"
         case (_, true): symbol = "exclamationmark.triangle"
         default: symbol = "mic"
         }
-        statusItem.button?.image = NSImage(
-            systemSymbolName: symbol,
-            accessibilityDescription: "UFlow dictation"
-        )
-        statusItem.button?.image?.isTemplate = true
+        guard let glyph = NSImage(systemSymbolName: symbol, accessibilityDescription: "UFlow dictation") else { return }
+        guard updateWaiting, !isRecording else {
+            glyph.isTemplate = true
+            statusItem.button?.image = glyph
+            return
+        }
+        statusItem.button?.image = Self.badged(glyph)
     }
+
+    /// The mic in the menu bar's own text colour, plus a small orange dot:
+    /// drawn at display time so it follows light and dark menu bars.
+    static func badged(_ glyph: NSImage) -> NSImage {
+        let size = NSSize(width: glyph.size.width + 3, height: glyph.size.height)
+        let badged = NSImage(size: size, flipped: false) { rect in
+            let tinted = glyph.copy() as! NSImage
+            tinted.lockFocus()
+            NSColor.labelColor.set()
+            NSRect(origin: .zero, size: tinted.size).fill(using: .sourceAtop)
+            tinted.unlockFocus()
+            tinted.draw(in: NSRect(origin: .zero, size: glyph.size))
+            let dot = NSRect(x: rect.maxX - 6, y: rect.maxY - 6, width: 6, height: 6)
+            NSColor(red: 0.96, green: 0.27, blue: 0.16, alpha: 1).setFill()
+            NSBezierPath(ovalIn: dot).fill()
+            return true
+        }
+        badged.isTemplate = false
+        badged.accessibilityDescription = "UFlow dictation — update available"
+        return badged
+    }
+
+    #if DEBUG
+    /// `--icon-test <out.png>`: the update-waiting icon on light and dark bars, 8x.
+    static func renderIconTest(to path: String) {
+        guard let glyph = NSImage(systemSymbolName: "mic", accessibilityDescription: nil) else { return }
+        let icon = badged(glyph)
+        let scale: CGFloat = 8, pad: CGFloat = 4
+        let cell = NSSize(width: (icon.size.width + pad * 2) * scale, height: (icon.size.height + pad * 2) * scale)
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(cell.width * 2), pixelsHigh: Int(cell.height),
+                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        for (i, name) in [NSAppearance.Name.aqua, .darkAqua].enumerated() {
+            NSAppearance(named: name)!.performAsCurrentDrawingAppearance {
+                let origin = CGFloat(i) * cell.width
+                (i == 0 ? NSColor(white: 0.93, alpha: 1) : NSColor(white: 0.15, alpha: 1)).setFill()
+                NSRect(x: origin, y: 0, width: cell.width, height: cell.height).fill()
+                icon.draw(in: NSRect(x: origin + pad * scale, y: pad * scale,
+                                     width: icon.size.width * scale, height: icon.size.height * scale))
+            }
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+    }
+    #endif
 
     // MARK: - Menu construction
 
@@ -196,7 +245,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// back to the release page if Terminal can't be opened.
     @objc private func updateClicked(_ sender: NSMenuItem) {
         guard let page = sender.representedObject as? URL else { return }
-        if !UpdateInstaller.runInTerminal() { NSWorkspace.shared.open(page) }
+        UpdateInstaller.install(fallback: page)
     }
 
     @objc private func soundSettingsClicked() {
@@ -272,6 +321,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 /// Runs scripts/install.sh from GitHub in Terminal: it quits this copy,
 /// installs the latest release to /Applications and opens it again.
 enum UpdateInstaller {
+    /// The one install action every update prompt uses (menu, window strip,
+    /// notification): the installer in Terminal, or the release page if
+    /// Terminal can't be opened.
+    @MainActor static func install(fallback page: URL) {
+        if !runInTerminal() { NSWorkspace.shared.open(page) }
+    }
+
     static let command = "curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash"
 
     static func runInTerminal() -> Bool {
@@ -286,5 +342,45 @@ enum UpdateInstaller {
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return false }
         NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
         return true
+    }
+}
+
+import UserNotifications
+
+/// One macOS notification per new version, "UFlow 1.5.3 is available";
+/// clicking it installs. Asks for notification permission the first time
+/// there is something to say.
+final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    static let shared = UpdateNotifier()
+    private static let notifiedKey = "updates.notifiedVersion"
+    private var page: URL?
+
+    @MainActor func announce(_ release: UpdateChecker.Release) {
+        page = release.page
+        guard UserDefaults.standard.string(forKey: Self.notifiedKey) != release.version else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "UFlow \(release.version) is available"
+            content.body = "Click to install. It takes about a minute; your settings and permissions stay."
+            content.sound = .default
+            center.add(UNNotificationRequest(identifier: "uflow.update.\(release.version)", content: content, trigger: nil))
+            DispatchQueue.main.async { UserDefaults.standard.set(release.version, forKey: Self.notifiedKey) }
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler done: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            if let page = self.page { UpdateInstaller.install(fallback: page) }
+            done()
+        }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
+        done([.banner, .sound])
     }
 }
