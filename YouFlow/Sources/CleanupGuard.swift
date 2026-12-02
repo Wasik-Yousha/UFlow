@@ -454,7 +454,7 @@ enum CleanupGuard {
                 let asks = !Set(ws).isDisjoint(with: qBN)
                     || (!ws.isEmpty && qENStart.contains(ws[0]))
                     || clauseStarts.contains(where: qENStart.contains)
-                    || ws.last == "right" || ws.last == "okay"
+                    || ws.last.map { (["right", "okay", "ok", "ওকে"] as [PyStr]).contains($0) } == true
                 if !asks {
                     p = p.dropLast() + (p.hasBangla ? "।" : ".")
                 }
@@ -968,6 +968,9 @@ extension CleanupGuard {
 
     fileprivate static let correctionMarks: Set<PyStr> = ["সরি", "sorry", "মানে", "wait", "actually", "rather"]
     fileprivate static let correctionPairs: Set<PyStr> = ["না না", "no wait", "i mean"]
+    /// polish.py `CLOSING_TAGS`: said last, these ask for agreement ("I'll
+    /// send it tomorrow, okay?"), so they are not filler.
+    fileprivate static let closingTags: Set<PyStr> = ["okay", "ok", "ওকে"]
     fileprivate static let negationWords: Set<PyStr> = [
         "না", "নাই", "নেই", "নি", "not", "no", "never", "dont", "don't", "doesnt", "didnt", "cant", "cannot",
         "wont", "isnt", "arent", "wasnt", "werent", "shouldnt", "couldnt", "wouldnt", "nothing", "nobody"]
@@ -1013,6 +1016,15 @@ extension CleanupGuard {
                 for k in pyRange(i, e) { kept[k] = words[k] }
             }
             i = e
+        }
+        // A closing tag the model cut goes back, as a question: "…, okay?"
+        if let last = words.indices.last, kept[last] == nil, closingTags.contains(norm(words[last])) {
+            if let prev = kept.keys.filter({ $0 < last }).max(), var p = kept[prev] {
+                while let c = p.last, c == "." || c == "।" { p = PyStr(scalars: p.u.dropLast()) }
+                if !(p.last.map { ",?!".unicodeScalars.contains($0) } ?? false) { p += "," }
+                kept[prev] = p
+            }
+            kept[last] = words[last].strip(punct) + "?"
         }
         if Double(kept.count) < (1 - maxCut) * Double(words.count) { return nil }
         var text = removeSpaceBeforePunct(kept.keys.sorted().map { kept[$0]! }.joined(" "))

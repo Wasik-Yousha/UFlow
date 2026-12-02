@@ -1,4 +1,5 @@
 import AVFAudio
+import AudioToolbox
 import AppKit
 import CoreAudio
 import CoreMedia
@@ -290,7 +291,7 @@ enum SpeechLanguage: String, CaseIterable, Codable, Sendable {
     var detail: String {
         switch self {
         case .english: "Apple's streaming model. Fastest; English only."
-        case .auto: "Speak English, Bangla or both — no switching. English sentences are typed by Apple's English model the moment you let go; anything with Bangla goes to Indic-Transcribe-Flex, the most accurate Bangla model we measured, and is typed in Bangla script (English words inside a Bangla sentence too, like \"প্রম্পট\"). One-time 1.1 GB download (macOS 15 and later)."
+        case .auto: "Speak English, Bangla or both — no switching. English is typed in English and Bangla in Bangla script, even in the same sentence (\"Just tell me কোনটা ভালো কাজ করবে\"). An English word said unclearly inside Bangla may come out in Bangla letters (\"মিটিং\"). Uses Indic-Transcribe-Flex, the most accurate Bangla model we measured: one-time 1.1 GB download (macOS 15 and later)."
         case .banglish: "English words stay English and Bangla is typed as Banglish, even in the same sentence (\"My name is Yusha mane amar nam iusha\"). One-time 539 MB download; text appears a moment after you let go."
         case .bangla: "English words stay English and Bangla is typed in Bangla script, even in the same sentence (\"My name is Yusha মানে আমার নাম ইউশা\"). One-time 539 MB download; text appears a moment after you let go."
         case .banglaOnly: "Everything is typed in Bangla script, English words included (\"মিটিং\"). Uses Indic-Transcribe-Flex, the most accurate Bangla model we measured: one-time 1.1 GB download (macOS 15 and later; 640 MB Whisper model on macOS 14). Text appears a moment after you let go."
@@ -442,20 +443,9 @@ actor SpeechEngine {
 
     private static let armTimeout: Duration = .seconds(5)
 
-    /// Whether the system's default input device is a Bluetooth one.
+    /// Whether the microphone UFlow records from is a Bluetooth one.
     static func defaultInputIsBluetooth() -> Bool {
-        var device = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr
-        else { return false }
-        var transport = UInt32(0)
-        size = UInt32(MemoryLayout<UInt32>.size)
-        address.mSelector = kAudioDevicePropertyTransportType
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr else { return false }
-        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        AudioInput.selected()?.isBluetooth ?? false
     }
 
     /// The armed capture if there is one, else a fresh one.
@@ -931,8 +921,16 @@ actor SpeechEngine {
                 Log.speech.info("Auto: short English (sounds like the Bangla model's text)")
                 return english.text
             }
-            Log.speech.info("Auto: Bangla model (Apple confidence \(english.confidence ?? -1, privacy: .public))")
-            return route(heard: heard, english: english, mode: mode)
+            // Each stretch from the model that heard it: English where Apple
+            // was sure and it sounds like what the Bangla model wrote.
+            let merged = await Self.autoMerge(heard: heard, english: english)
+            Log.speech.info("Auto: \(merged.englishWords, privacy: .public) of \(merged.totalWords, privacy: .public) words English (Apple confidence \(english.confidence ?? -1, privacy: .public))")
+            #if DEBUG
+            if ProcessInfo.processInfo.environment["UFLOW_TRACE"] != nil {
+                FileHandle.standardError.write(Data("TRACE\tapple=\(english.text)\tconf=\(english.confidence.map { String(format: "%.3f", $0) } ?? "-")\twhisper=\(heard)\tout=\(merged.text)\n".utf8))
+            }
+            #endif
+            return merged.text
         }
         if let confidence = english.confidence, confidence >= Self.englishConfidence, !english.text.isEmpty {
             // Apple is sure — about the words it understood. Bangla inside an
@@ -1062,6 +1060,22 @@ actor SpeechEngine {
         "to", "tho", "je", "jao", "khao", "dao", "nao", "aro", "shono", "dekho", "keno", "acha",
     ]
 
+    /// Automatic mode's merge (`AutoMerge`), on the main thread for the
+    /// system spell checker, which spells back English words Apple missed.
+    @MainActor
+    static func autoMerge(heard: String, english: AppleTranscript) -> AutoMerge.Result {
+        guard !heard.isEmpty else { return AutoMerge.Result(text: heard, englishWords: 0, totalWords: 0) }
+        let checker = NSSpellChecker.shared
+        return AutoMerge.apply(heard: heard, apple: english.words, realEnglish: english.realEnglish) { word in
+            guard word.count >= 3, word.unicodeScalars.allSatisfy(\.isASCII),
+                  let guess = checker.guesses(forWordRange: NSRange(location: 0, length: (word as NSString).length),
+                                              in: word, language: "en", inSpellDocumentWithTag: 0)?.first,
+                  EnglishSpelling.similarity(EnglishSpelling.key(word), EnglishSpelling.key(guess)) >= 0.6
+            else { return nil }
+            return guess
+        }
+    }
+
     /// Apple's words that the system dictionary knows as English, minus
     /// common Bangla words that also spell as English.
     @MainActor
@@ -1130,11 +1144,11 @@ actor SpeechEngine {
     }
 
     private func routeChoice(heard: String, english: AppleTranscript, mode: SpeechLanguage) -> String {
-        // Automatic mode decided in `pick`; the Bangla model's text stands,
-        // even empty (a "হ্যাঁ" Apple heard as "And." at 0.11 stays out). It
-        // writes English words in Bangla script by design (like Gemini), so
-        // re-spelling with Apple's words would duplicate them.
-        if mode == .auto { return heard }
+        // Automatic mode merges in `pick` (`autoMerge`); this is only a fallback.
+        if mode == .auto {
+            return heard.isEmpty ? heard
+                : AutoMerge.apply(heard: heard, apple: english.words, realEnglish: english.realEnglish).text
+        }
         let hasBangla = heard.unicodeScalars.contains { (0x0980...0x09FF).contains($0.value) }
         if !hasBangla, !english.text.isEmpty { return english.text }
         return EnglishSpelling.apply(to: heard, apple: english.words, realEnglish: english.realEnglish)
@@ -1454,34 +1468,133 @@ actor SpeechEngine {
 
 // MARK: - Audio tap helpers
 
-/// The system's default input device, as CoreAudio sees it.
+/// The microphones CoreAudio can see, and the one UFlow records from: the
+/// one picked in Settings when it is connected, otherwise the system default.
 enum AudioInput {
-    /// The default input's name, or nil when the Mac has no microphone at all
-    /// (a Mac mini, Mac Studio or Mac Pro with nothing plugged in).
-    static func current() -> String? {
-        var device = AudioDeviceID(0)
+    struct Device: Identifiable, Hashable, Sendable {
+        let id: AudioDeviceID
+        /// Stable across reboots and reconnections; what Settings saves.
+        let uid: String
+        let name: String
+        let isBluetooth: Bool
+    }
+
+    /// UserDefaults key for the chosen device's UID; absent = system default.
+    /// Read straight from UserDefaults (thread-safe) because the capture is
+    /// started off the main actor.
+    static let preferenceKey = "audio.inputDevice"
+
+    static var preferredUID: String? { UserDefaults.standard.string(forKey: preferenceKey) }
+
+    /// Every device that can record, in CoreAudio's order.
+    static func all() -> [Device] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr
+        else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr
+        else { return [] }
+        return ids.compactMap(device)
+    }
+
+    /// The system's default input, if it can record.
+    static func systemDefault() -> Device? {
+        var id = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
                                                  mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
-              device != kAudioObjectUnknown else { return nil }
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return nil }
+        return device(id)
+    }
 
-        // A device with no input streams can't record, whatever it's called.
-        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
-                                             mScope: kAudioObjectPropertyScopeInput,
-                                             mElement: kAudioObjectPropertyElementMain)
-        size = 0
-        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+    /// The microphone picked in Settings, when it is connected.
+    static func chosen() -> Device? {
+        guard let uid = preferredUID else { return nil }
+        return all().first { $0.uid == uid }
+    }
 
-        address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+    /// What a recording uses: the chosen mic, or the system default when none
+    /// is chosen or the chosen one is unplugged. Nil: no microphone at all.
+    static func selected() -> Device? { chosen() ?? systemDefault() }
+
+    /// The selected input's name, or nil when the Mac has no microphone at all
+    /// (a Mac mini, Mac Studio or Mac Pro with nothing plugged in).
+    static func current() -> String? { selected()?.name }
+
+    /// Points an engine's input node at the chosen mic. Without a choice (or
+    /// with it unplugged) the node keeps following the system default.
+    static func applyChoice(to input: AVAudioInputNode) {
+        guard let device = chosen(), device.id != systemDefault()?.id, let unit = input.audioUnit else { return }
+        var id = device.id
+        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        if status != noErr {
+            Log.speech.error("Could not switch to \(device.name, privacy: .public) (\(status, privacy: .public)); using the system default")
+        }
+    }
+
+    /// A device's details, or nil when it has no input streams.
+    private static func device(_ id: AudioDeviceID) -> Device? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioObjectPropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let name = string(id, kAudioObjectPropertyName) ?? "Microphone"
+        let uid = string(id, kAudioDevicePropertyDeviceUID) ?? "\(id)"
+        var transport = UInt32(0)
+        size = UInt32(MemoryLayout<UInt32>.size)
+        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
                                              mScope: kAudioObjectPropertyScopeGlobal,
                                              mElement: kAudioObjectPropertyElementMain)
-        var name: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr,
-              let name else { return "Microphone" }
-        return name.takeRetainedValue() as String
+        _ = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport)
+        let bluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        return Device(id: id, uid: uid, name: name, isBluetooth: bluetooth)
+    }
+
+    private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+}
+
+/// The input device list for Settings, kept current as microphones are
+/// plugged in, unplugged or the system default changes.
+@MainActor
+final class InputDeviceList: ObservableObject {
+    /// One list for the whole app: its CoreAudio listeners live as long as it.
+    static let shared = InputDeviceList()
+
+    @Published private(set) var devices: [AudioInput.Device] = AudioInput.all()
+    @Published private(set) var systemDefault: AudioInput.Device? = AudioInput.systemDefault()
+
+    private let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice]
+    private var listener: AudioObjectPropertyListenerBlock?
+
+    private init() {
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        self.listener = listener
+        for selector in selectors {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+    }
+
+    func refresh() {
+        devices = AudioInput.all()
+        systemDefault = AudioInput.systemDefault()
     }
 }
 
@@ -1528,6 +1641,7 @@ final class MicCapture: @unchecked Sendable {
         // surface as the cryptic "input format is unavailable".
         guard AudioInput.current() != nil else { throw SpeechEngineError.noMicrophone }
         let input = engine.inputNode
+        AudioInput.applyChoice(to: input)
         format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw AudioInput.current() == nil ? SpeechEngineError.noMicrophone
@@ -1560,6 +1674,7 @@ final class MicCapture: @unchecked Sendable {
 
         let input = engine.inputNode
         input.removeTap(onBus: 0)
+        AudioInput.applyChoice(to: input)
         let device = input.inputFormat(forBus: 0)
         guard device.sampleRate > 0, device.channelCount > 0 else {
             Log.speech.error("Input device changed to one with no usable format; capture stopped")

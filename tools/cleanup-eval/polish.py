@@ -68,6 +68,8 @@ NUM_WORDS = {"এক", "দুই", "তিন", "চার", "পাঁচ", "�
              "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "hundred", "thousand"}
 
 CORRECTION_MARKS = {"সরি", "sorry", "মানে", "wait", "actually", "rather"}
+# Said last, these ask for agreement ("I'll send it tomorrow, okay?"): not filler.
+CLOSING_TAGS = {"okay", "ok", "ওকে"}
 
 def sensitive(word):
     w = norm(word)
@@ -105,6 +107,15 @@ def polish_project(spoken, model_out, max_cut=0.55):
         if risky and proof(words, i, e) != "strong" and not restated:
             for k in range(i, e): kept[k] = words[k]
         i = e
+    # A closing tag the model cut goes back, as a question: "..., okay?"
+    last = len(words) - 1
+    if words and last not in kept and norm(words[last]) in CLOSING_TAGS:
+        prev = max((k for k in kept if k < last), default=None)
+        if prev is not None:
+            p = re.sub(r"[.।]+$", "", kept[prev])
+            if not re.search(r"[,?!]$", p): p += ","
+            kept[prev] = p
+        kept[last] = words[last].strip(PUNCT) + "?"
     if len(kept) < (1 - max_cut) * len(words): return None
     text = " ".join(kept[k] for k in sorted(kept))
     text = re.sub(r"\s+([" + PUNCT + r"])", r"\1", text)

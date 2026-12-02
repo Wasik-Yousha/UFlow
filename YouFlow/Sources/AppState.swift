@@ -54,6 +54,16 @@ final class AppState: ObservableObject, StatusInfoProvider {
         self?.pasteLastDictation()
     }
     private var pasteLastTask: Task<Void, Never>?
+    private lazy var languageShortcut = GlobalShortcut(settings.languageShortcut.combo ?? LanguageShortcut.default.combo!,
+                                                       id: 2) { [weak self] in
+        self?.switchToNextLanguage()
+    }
+    private let notice = NoticePanelController()
+    /// A dictation younger than this when the language shortcut fires was
+    /// started by the shortcut's own keys, and is dropped.
+    private static let shortcutDictationWindow: Duration = .seconds(3)
+    /// The language shortcut couldn't be registered (another app owns it).
+    @Published private(set) var languageShortcutUnavailable = false
     private(set) weak var statusBarController: StatusBarController?
 
     // MARK: - Published state
@@ -114,6 +124,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
 
     /// Presses shorter than this are treated as accidental taps.
     private static let minimumPressDuration: Duration = .milliseconds(120)
+    /// The mic stays on this long after the key is let go: people let go
+    /// while still finishing the last word, and its end was being cut off.
+    private static let releaseTail: Duration = .milliseconds(300)
 
     /// Hard cap on one recording. Past it the session stops as if the key was
     /// released and the transcript is still delivered. A backstop for a release
@@ -145,6 +158,12 @@ final class AppState: ObservableObject, StatusInfoProvider {
         settings.$hotkey
             .dropFirst()
             .sink { [weak self] trigger in self?.hotkeyManager.setTrigger(trigger) }
+            .store(in: &cancellables)
+
+        settings.$languageShortcut
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] choice in self?.applyLanguageShortcut(choice) }
             .store(in: &cancellables)
 
         settings.$keepRecordings
@@ -237,7 +256,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
         controller.install(provider: self)
     }
 
-    var hotkeyDescription: String { settings.hotkey.displayName }
+    var hotkeyDescription: String { settings.hotkey.keyCapName }
 
     /// Whether the key listener is running (it needs Input Monitoring).
     var hotkeyInstalled: Bool { hotkeyManager.isInstalled }
@@ -277,6 +296,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
         attemptHotkeyInstall()
         // Needs no permission, so it works even while Input Monitoring is pending.
         pasteLastShortcut.register()
+        applyLanguageShortcut(settings.languageShortcut)
 
         // Engine preparation only requires the microphone — decoupled from
         // event-tap permissions so speech assets download even while the user
@@ -721,6 +741,18 @@ final class AppState: ObservableObject, StatusInfoProvider {
                 return
             }
 
+            if origin == .hotkey {
+                try? await Task.sleep(for: Self.releaseTail)
+                // A language switch can discard the dictation during the tail.
+                if isShortPress {
+                    Log.speech.info("Session discarded during the release tail")
+                    hud.hide()
+                    await engine.cancelSession()
+                    state = .ready
+                    return
+                }
+            }
+
             state = .transcribing
             if origin == .hotkey { hud.showTranscribing() }
             // Shaped for the app the text goes into; the window's own
@@ -894,6 +926,45 @@ extension AppState {
     var detailLine: String? {
         engineDetailText
     }
+
+    private func applyLanguageShortcut(_ choice: LanguageShortcut) {
+        languageShortcutUnavailable = !languageShortcut.change(to: choice.combo)
+    }
+
+    /// The language shortcut: the next language in the menu's order, said in
+    /// a notice. Not while a dictation is running: it was started in one
+    /// language and finishes in it.
+    func switchToNextLanguage() {
+        if let running = sessionTask {
+            // The shortcut shares keys with the dictation hotkey (Windows +
+            // Alt, then L): holding them a moment started a dictation before
+            // L arrived. A dictation that young was the shortcut, not speech.
+            guard origin == .hotkey, state == .recording, let started = pressStartedAt,
+                  ContinuousClock.now - started < Self.shortcutDictationWindow else {
+                SoundKit.play(.error)
+                notice.show("Language: \(settings.language.label)", detail: "Can't switch while dictating")
+                return
+            }
+            Log.app.info("Language shortcut during a just-started dictation — discarding it")
+            isShortPress = true
+            signalRelease()
+            Task { [weak self] in
+                await running.value
+                self?.switchToNextLanguage()
+            }
+            return
+        }
+        let all = SpeechLanguage.allCases
+        let next = all[((all.firstIndex(of: settings.language) ?? 0) + 1) % all.count]
+        settings.language = next
+        SoundKit.play(.tabSwitch)
+        notice.show("Language: \(next.label)")
+        Log.app.info("Language switched by shortcut to \(next.rawValue, privacy: .public)")
+    }
+
+    var languageShortcutCombo: GlobalShortcut.Combo? { settings.languageShortcut.combo }
+
+    func nextLanguageRequested() { switchToNextLanguage() }
 
     var dictationLanguage: SpeechLanguage {
         get { settings.language }
