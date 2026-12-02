@@ -212,6 +212,9 @@ final class AppState: ObservableObject, StatusInfoProvider {
             }
             .store(in: &cancellables)
 
+        // Tidy up after an update: its folder in the temporary directory.
+        DispatchQueue.global(qos: .utility).async { InAppUpdater.removeLeftovers() }
+
         settings.$checkForUpdates
             .removeDuplicates()
             .sink { [weak self] enabled in self?.updates.setEnabled(enabled) }
