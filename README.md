@@ -24,7 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/ins
 ## New in 1.5.2: smoother on every Mac
 
 - **Mac mini, Mac Studio, Mac Pro:** with no microphone plugged in, UFlow says so and shows the current input in the menu bar, instead of "input format is unavailable".
-- **Updates install themselves.** "Update Available" runs the installer in Terminal, so macOS no longer refuses the new version ("UFlow Not Opened").
+- **You'll know when there's an update.** UFlow checks every few hours and after your Mac wakes. A new version shows as an orange dot on the menu bar icon, a "ready" strip in the main window and one notification, each with **Install**.
+- **Updates install themselves.** Install runs the installer in Terminal, so macOS no longer refuses the new version ("UFlow Not Opened").
 - **Downloads survive a bad connection.** The Bangla model and the clean-up model resume where they stopped after a drop. With no internet, UFlow says so and continues the Bangla download by itself once you're back online.
 - **macOS 14 and 15:** if macOS hasn't downloaded its on-device English yet, UFlow tells you how (turn on Dictation once) instead of "not supported".
 

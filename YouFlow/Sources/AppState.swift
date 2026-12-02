@@ -1,4 +1,5 @@
 import Network
+import UserNotifications
 import AppKit
 import Carbon.HIToolbox
 import AVFAudio
@@ -58,7 +59,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
     // MARK: - Published state
 
     @Published private(set) var state: DictationState = .initializing {
-        didSet { statusBarController?.refreshIcon(isRecording: isRecording, isError: isFaulted) }
+        didSet { refreshStatusIcon() }
     }
 
     /// Microphone level, 0…1, republished from the audio tap. The meter view
@@ -133,7 +134,8 @@ final class AppState: ObservableObject, StatusInfoProvider {
         // transcript or dictionary edit would never redraw the window. Forward
         // their change notifications into this object's own.
         for nested in [transcripts.objectWillChange, dictionary.objectWillChange,
-                       settings.objectWillChange, suggestions.objectWillChange] {
+                       settings.objectWillChange, suggestions.objectWillChange,
+                       updates.objectWillChange] {
             nested
                 .sink { [weak self] in self?.objectWillChange.send() }
                 .store(in: &cancellables)
@@ -214,6 +216,17 @@ final class AppState: ObservableObject, StatusInfoProvider {
             .removeDuplicates()
             .sink { [weak self] enabled in self?.updates.setEnabled(enabled) }
             .store(in: &cancellables)
+
+        // A waiting update puts a dot on the menu bar icon.
+        updates.$available
+            .removeDuplicates()
+            .sink { [weak self] _ in DispatchQueue.main.async { self?.refreshStatusIcon() } }
+            .store(in: &cancellables)
+    }
+
+    private func refreshStatusIcon() {
+        statusBarController?.refreshIcon(isRecording: isRecording, isError: isFaulted,
+                                         updateWaiting: updates.available != nil)
     }
 
     func attachStatusBar(_ controller: StatusBarController) {
@@ -975,13 +988,24 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var available: Release?
     private var timer: Timer?
     private static let endpoint = URL(string: "https://api.github.com/repos/Wasik-Yousha/UFlow/releases/latest")!
-    private static let interval: TimeInterval = 24 * 60 * 60
+    /// Every few hours, plus after the Mac wakes (a sleeping Mac's timer
+    /// fires late), so a release reaches everyone within hours.
+    private static let interval: TimeInterval = 4 * 60 * 60
+    private var wakeObserver: NSObjectProtocol?
 
     func setEnabled(_ enabled: Bool) {
         timer?.invalidate()
         timer = nil
+        if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
+        wakeObserver = nil
         guard enabled else { available = nil; return }
         check()
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            // Give the network a moment to come back after wake.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { self?.check() }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.check() }
         }
@@ -998,9 +1022,16 @@ final class UpdateChecker: ObservableObject {
                   let tag = json["tag_name"] as? String,
                   let page = (json["html_url"] as? String).flatMap(URL.init(string:)) else { return }
             let latest = String(tag.drop(while: { $0 == "v" || $0 == "V" }))
-            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            var current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+            #if DEBUG
+            // UFLOW_PRETEND_VERSION=1.0: test the update prompts against the real latest release.
+            if let pretend = ProcessInfo.processInfo.environment["UFLOW_PRETEND_VERSION"] { current = pretend }
+            #endif
             available = Self.isNewer(latest, than: current) ? Release(version: latest, page: page) : nil
-            if let available { Log.app.info("Update available: \(available.version, privacy: .public)") }
+            if let available {
+                Log.app.info("Update available: \(available.version, privacy: .public)")
+                UpdateNotifier.shared.announce(available)
+            }
         }
     }
 

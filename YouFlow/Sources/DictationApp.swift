@@ -71,6 +71,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         CorrectionEngine.selfCheck()
         if CommandLine.arguments.contains("--self-check") { NSApp.terminate(nil); return }
+        if let flag = CommandLine.arguments.firstIndex(of: "--icon-test"), flag + 1 < CommandLine.arguments.count {
+            StatusBarController.renderIconTest(to: CommandLine.arguments[flag + 1])
+            exit(0)
+        }
         if let flag = CommandLine.arguments.firstIndex(of: "--download-test"), flag + 1 < CommandLine.arguments.count,
            let url = URL(string: CommandLine.arguments[flag + 1]) {
             Task {

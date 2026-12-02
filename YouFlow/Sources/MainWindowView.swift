@@ -18,6 +18,8 @@ struct MainWindowView: View {
     @EnvironmentObject private var app: AppState
     @State private var tab: Tab
     @State private var dropTargeted = false
+    /// "Later" hides the strip for that version only; the next one shows again.
+    @AppStorage("updates.dismissedVersion") private var dismissedUpdate = ""
 
     /// Non-zero only when rendering a snapshot, so the meter has something to
     /// show in a still image.
@@ -44,6 +46,10 @@ struct MainWindowView: View {
             VStack(spacing: Tok.S.s8) {
                 DeckView(previewLevel: previewLevel)
                 TabStrip(selection: $tab)
+                if let update = app.updates.available, dismissedUpdate != update.version {
+                    UpdateStrip(update: update) { dismissedUpdate = update.version }
+                        .transition(.opacity)
+                }
 
                 Group {
                     switch tab {
@@ -268,5 +274,35 @@ private struct SettingsButton: View {
         .animation(Tok.M.press, value: isSelected)
         .animation(Tok.M.hover, value: hovering)
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+    }
+}
+
+/// "UFlow 1.5.3 is ready" under the tabs, with Install and Later.
+private struct UpdateStrip: View {
+    let update: UpdateChecker.Release
+    let later: () -> Void
+
+    var body: some View {
+        HStack(spacing: Tok.S.s12) {
+            Circle()
+                .fill(Tok.C.ledLamp)
+                .shadow(color: Tok.C.ledLamp.opacity(Tok.Sh.ledGlowOpacity), radius: Tok.Sh.ledGlowRadius)
+                .frame(width: 8, height: 8)
+            Text("UFlow \(update.version) is ready")
+                .tokType(Tok.T.tab)
+                .foregroundStyle(Tok.C.textPrimary)
+            Text("Installs in about a minute. Settings and permissions stay.")
+                .tokType(Tok.T.caption)
+                .foregroundStyle(Tok.C.textSecondary)
+            Spacer()
+            TokTextButton(title: "Later", tint: Tok.C.textSecondary, sound: .tabSwitch, action: later)
+            TokTextButton(title: "Install", sound: .tabSwitch, bordered: true) {
+                UpdateInstaller.install(fallback: update.page)
+            }
+        }
+        .padding(.horizontal, Tok.S.s16)
+        .frame(height: 40)
+        .background(Tok.C.panelFace, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
     }
 }
