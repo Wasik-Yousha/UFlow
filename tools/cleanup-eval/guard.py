@@ -206,7 +206,7 @@ def fix_questions(text):
             ws = [norm(w) for w in p.split()]
             # A question can start after a comma: "Hey, how are you?"
             starts = [norm(c.split()[0]) for c in p.split(",") if c.split()]
-            asks = bool(set(ws) & Q_BN) or (ws and ws[0] in Q_EN_START) or "right" in ws[-1:] or "okay" in ws[-1:] \
+            asks = bool(set(ws) & Q_BN) or (ws and ws[0] in Q_EN_START) or (ws[-1:] and ws[-1] in ("right", "okay", "ok", "ওকে")) \
                 or any(s in Q_EN_START for s in starts)
             if not asks:
                 p = p[:-1] + ("।" if re.search(r"[ঀ-৿]", p) else ".")

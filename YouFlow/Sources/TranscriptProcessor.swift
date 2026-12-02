@@ -1306,6 +1306,12 @@ enum AutoMerge {
             for (k, word) in spelled { english[k] = word }
         }
 
+        // 5. A closing "ওকে" after English is the English tag: "…, okay?".
+        if let k = units.indices.last, english[k] == nil, english.contains(where: { $0 != nil }),
+           units[k].h.count == 1, strip(h[units[k].h.lowerBound]) == "ওকে" {
+            english[k] = "okay" + trail(h[units[k].h.lowerBound])
+        }
+
         let englishCount = units.indices.filter { english[$0] != nil }.reduce(0) { $0 + units[$1].h.count }
         var out: [String] = []
         for (k, u) in units.enumerated() {
