@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import IOKit
 
 /// Global push-to-talk trigger manager.
 ///
@@ -79,6 +80,22 @@ final class HotkeyManager {
             return (mods + [key.map(Self.keyName)].compactMap { $0 }).joined(separator: " + ")
         }
 
+        /// The name printed on the keys of the keyboard in use: "Windows +
+        /// Space" on a PC keyboard, after any Control/Command swap in System
+        /// Settings. Same as `displayName` on an Apple keyboard.
+        var keyCapName: String {
+            guard let caps = KeyCaps.current() else { return displayName }
+            let mods = modifiers.compactMap(Self.modifierKey).sorted { $0.order < $1.order }
+                .map { caps.names[$0.code] ?? $0.name }
+            return (mods + [key.map(Self.keyName)].compactMap { $0 }).joined(separator: " + ")
+        }
+
+        /// For menus: the key-cap name, with the Mac name after it when they differ.
+        var menuName: String {
+            let caps = keyCapName
+            return caps == displayName ? caps : "\(caps)  (\(displayName))"
+        }
+
         private static let specialKeyNames: [Int: String] = [
             kVK_Space: "Space", kVK_Return: "Return", kVK_Tab: "Tab", kVK_Delete: "Delete",
             kVK_ForwardDelete: "Forward Delete", kVK_Escape: "Escape", kVK_Help: "Help",
@@ -152,7 +169,7 @@ final class HotkeyManager {
 
         /// The name a Hold choice shows.
         static func holdName(_ modifiers: [Int]) -> String {
-            modifiers.isEmpty ? "Nothing (F key alone)" : Trigger(modifiers: modifiers).displayName
+            modifiers.isEmpty ? "Nothing (F key alone)" : Trigger(modifiers: modifiers).menuName
         }
 
         /// Why this combination can't be a hotkey, or nil when it can.
@@ -853,3 +870,95 @@ extension HotkeyManager {
     }
 }
 #endif
+
+// MARK: - Key caps
+
+/// What the modifier keys are called on the keyboard in use.
+///
+/// UFlow sees keys by their Mac role (Control, Option, Command). A PC keyboard
+/// labels them Ctrl, Alt and Windows, and Windows users often swap Control and
+/// Command in System Settings → Keyboard → Modifier Keys so Ctrl+C still
+/// copies. Then the key printed "Right Ctrl" sends Right Command, and a
+/// "Right Control" hotkey can never fire. This maps each role back to the key
+/// that produces it, so Settings can say "Right Ctrl".
+enum KeyCaps {
+    struct Info {
+        /// The keyboard's name, e.g. "Xiaomi Wireless Keyboard and Mouse Combo 2".
+        let keyboard: String
+        /// Mac modifier key code → name printed on the PC key that sends it.
+        let names: [Int: String]
+        /// Control and Command are swapped in System Settings.
+        let swapsControlCommand: Bool
+    }
+
+    /// HID usage (page 7) of each modifier → (Mac key code, PC key-cap name).
+    private static let usages: [(usage: Int, code: Int, cap: String)] = [
+        (0xE0, kVK_Control, "Ctrl"), (0xE1, kVK_Shift, "Shift"),
+        (0xE2, kVK_Option, "Alt"), (0xE3, kVK_Command, "Windows"),
+        (0xE4, kVK_RightControl, "Right Ctrl"), (0xE5, kVK_RightShift, "Right Shift"),
+        (0xE6, kVK_RightOption, "Right Alt"), (0xE7, kVK_RightCommand, "Right Windows"),
+    ]
+    private static let appleVendors: Set<Int> = [0x05AC, 0x004C]
+
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cached: (at: Date, info: Info?)?
+
+    /// Nil when no PC keyboard is connected (Mac names are right as they are).
+    /// Rechecked at most every few seconds: menus ask for names often.
+    static func current() -> Info? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached, Date().timeIntervalSince(cached.at) < 3 { return cached.info }
+        let info = detect()
+        cached = (Date(), info)
+        return info
+    }
+
+    private static func detect() -> Info? {
+        guard let keyboard = pcKeyboards().first else { return nil }
+        // Src → Dst, by HID usage, for this keyboard.
+        var remap: [Int: Int] = [:]
+        let key = "com.apple.keyboard.modifiermapping.\(keyboard.vendor)-\(keyboard.product)-0" as CFString
+        if let entries = CFPreferencesCopyValue(key, kCFPreferencesAnyApplication, kCFPreferencesCurrentUser,
+                                                kCFPreferencesCurrentHost) as? [[String: Any]] {
+            for entry in entries {
+                guard let src = (entry["HIDKeyboardModifierMappingSrc"] as? NSNumber)?.int64Value,
+                      let dst = (entry["HIDKeyboardModifierMappingDst"] as? NSNumber)?.int64Value else { continue }
+                remap[Int(src & 0xFF)] = Int(dst & 0xFF)
+            }
+        }
+        var names: [Int: String] = [:]
+        for (usage, _, cap) in usages {
+            let produced = remap[usage] ?? usage
+            guard let role = usages.first(where: { $0.usage == produced }), names[role.code] == nil else { continue }
+            names[role.code] = cap
+        }
+        let swapped = remap[0xE0] == 0xE3 || remap[0xE3] == 0xE0
+        return Info(keyboard: keyboard.name, names: names, swapsControlCommand: swapped)
+    }
+
+    /// Connected keyboards not made by Apple. Read from the I/O registry,
+    /// which needs no permission.
+    private static func pcKeyboards() -> [(name: String, vendor: Int, product: Int)] {
+        guard let matching = IOServiceMatching("IOHIDDevice") as NSMutableDictionary? else { return [] }
+        matching["PrimaryUsagePage"] = 1
+        matching["PrimaryUsage"] = 6
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iterator) == KERN_SUCCESS else { return [] }
+        defer { IOObjectRelease(iterator) }
+        var found: [(String, Int, Int)] = []
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            func property(_ name: String) -> Any? {
+                IORegistryEntryCreateCFProperty(service, name as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+            }
+            let vendor = (property("VendorID") as? NSNumber)?.intValue ?? 0
+            let product = (property("ProductID") as? NSNumber)?.intValue ?? 0
+            let builtIn = (property("Built-In") as? NSNumber)?.boolValue ?? false
+            guard !builtIn, vendor != 0, !appleVendors.contains(vendor),
+                  !found.contains(where: { $0.1 == vendor && $0.2 == product }) else { continue }
+            found.append((property("Product") as? String ?? "your keyboard", vendor, product))
+        }
+        return found
+    }
+}

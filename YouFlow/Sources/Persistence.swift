@@ -618,6 +618,12 @@ final class AppSettings: ObservableObject {
     @Published var language: SpeechLanguage { didSet { defaults.set(language.rawValue, forKey: Key.language) } }
     @Published var showMenuBarItem: Bool { didSet { defaults.set(showMenuBarItem, forKey: Key.menuBar) } }
 
+    /// The microphone to record from, by CoreAudio device UID; nil follows
+    /// the system default. Applied at the start of each recording.
+    @Published var microphoneUID: String? {
+        didSet { defaults.set(microphoneUID, forKey: AudioInput.preferenceKey) }
+    }
+
     /// Opt-in, off by default: it reads the text field a dictation went into
     /// (once after the paste, once after the user had time to fix it).
     @Published var learnFromCorrections: Bool {
@@ -693,6 +699,7 @@ final class AppSettings: ObservableObject {
         language = (defaults.string(forKey: Key.language).flatMap(SpeechLanguage.init(rawValue:))) ?? .english
         soundEnabled = defaults.object(forKey: Key.sound) as? Bool ?? true
         showMenuBarItem = defaults.object(forKey: Key.menuBar) as? Bool ?? true
+        microphoneUID = defaults.string(forKey: AudioInput.preferenceKey)
         learnFromCorrections = defaults.object(forKey: Key.learnFromCorrections) as? Bool ?? false
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
         formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true
