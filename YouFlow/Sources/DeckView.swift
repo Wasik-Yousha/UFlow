@@ -53,6 +53,8 @@ struct DeckView: View {
 
 /// Where a cassette deck puts the manufacturer's badge and model number.
 private struct BrandPlate: View {
+
+    static let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
     var body: some View {
         VStack(alignment: .leading, spacing: Tok.S.s8) {
             if let plate = BrandAsset.namePlate {
@@ -69,7 +71,9 @@ private struct BrandPlate: View {
             }
 
             VStack(alignment: .leading, spacing: Tok.S.s4) {
-                Text("UF-715S")
+                // The model number is the running version, so the plate
+                // always says which release this is: "UF-1.5.3".
+                Text("UF-\(Self.version)")
                     .tokType(Tok.T.hardware)
                     .foregroundStyle(Tok.C.textSecondary)
                 Text("On-device")
