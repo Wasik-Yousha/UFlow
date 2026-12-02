@@ -84,6 +84,15 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
+                Picker("Next language", selection: Binding(
+                    get: { app.settings.languageShortcut },
+                    set: { app.settings.languageShortcut = $0 }
+                )) {
+                    ForEach(LanguageShortcut.allCases, id: \.self) { Text($0.name).tag($0) }
+                }
+                if let note = LanguageShortcutHelp.note(app) {
+                    Text(note).font(.callout).foregroundStyle(.secondary)
+                }
             } header: {
                 Text("Language")
             }
@@ -697,7 +706,30 @@ private struct LanguageModule: View {
                     .tokType(Tok.T.caption)
                     .foregroundStyle(Tok.C.textTertiary)
             }
+            DeckRow(label: "Next language") {
+                DeckMenu(value: app.settings.languageShortcut, options: LanguageShortcut.allCases,
+                         name: \.name) { app.settings.languageShortcut = $0 }
+            }
+            .padding(.top, Tok.S.s4)
+            if let note = LanguageShortcutHelp.note(app) {
+                DeckNote(text: note, tint: app.languageShortcutUnavailable ? Tok.C.danger : Tok.C.textSecondary)
+            }
         }
+    }
+}
+
+/// Wording under the language shortcut, for both Settings views.
+@MainActor
+enum LanguageShortcutHelp {
+    static func note(_ app: AppState) -> String? {
+        let choice = app.settings.languageShortcut
+        guard choice != .off else { return nil }
+        if app.languageShortcutUnavailable { return "Another app already uses \(choice.name). Pick another." }
+        if let caution = choice.caution { return caution }
+        let base = "Press \(choice.name) anywhere to step to the next language. A note on screen says which one is on."
+        return choice.overlaps(app.settings.hotkey)
+            ? base + " It starts with your dictation keys, so press it quickly (or pick one without them)."
+            : base
     }
 }
 

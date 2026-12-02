@@ -1125,6 +1125,212 @@ enum EnglishSpelling {
     }
 }
 
+// MARK: - Automatic mode merge
+
+/// Automatic mode's merge of the two transcripts of one dictation.
+///
+/// The Bangla model (Indic-Transcribe-Flex) writes everything in Bangla
+/// script, English included ("লেট মি চেক"). Apple's English model is sure of
+/// the English it hears and unsure of the Bangla, for which it invents words
+/// ("asobai" 0.10 for "আছো ভাই"). Lined up by sound, each stretch takes
+/// whichever side heard it: Apple's English words where it was sure and they
+/// sound like what the Bangla model wrote, the Bangla model's words elsewhere.
+///
+/// Measured on one speaker's 25 s English/Bangla/mixed recording: English at
+/// 0.80–1.00 per word (a few 0.40–0.65), Bangla's invented English at
+/// 0.03–0.42, with a handful of confident traps ("to become" 0.96/0.89 for
+/// "তুমি কেমন", "shut" 0.91 for "সাথে") that sound unlike the Bangla. Those
+/// are why a lone English word between Bangla ones needs a near-perfect match.
+enum AutoMerge {
+    struct Result { let text: String; let englishWords: Int; let totalWords: Int }
+
+    static let minSimilarity = 0.4
+    static let runConfidence = 0.4
+    static let loneConfidence = 0.9
+    static let loneSimilarity = 0.75
+    /// Every run needs one word that clearly is English: sounds alike and
+    /// Apple fairly sure. Two weak matches side by side are Bangla
+    /// ("সাথে মিটিং" → "shut@0.91 meeting@0.41").
+    static let anchorSimilarity = 0.75
+    static let anchorConfidence = 0.6
+    /// Growing a run into a neighbour Apple heard as English.
+    static let growConfidence = 0.5
+    /// Apple is unsure of a sentence's last word even in plain English
+    /// ("last.@0.32" after nine words at 0.97 or more), so a last word that
+    /// sounds like the Bangla model's needs only this beside English.
+    static let lastWordConfidence = 0.25
+    static let lastWordSimilarity = 0.6
+    /// A word paired with several of Apple's needs every one of them fairly
+    /// sure: "ক্লায়েন্টের" against "client@0.98 is@0.44" is not "client is".
+    static let multiWordConfidence = 0.6
+
+    /// Very common Bangla words, never replaced: the Bangla model writes
+    /// them only for Bangla speech, and Apple sometimes hears English in them
+    /// with confidence ("shut@0.71" for সাথে).
+    static let banglaWords: Set<String> = [
+        "আমি", "আমরা", "আমার", "আমাদের", "তুমি", "তোমার", "তোমরা", "আপনি", "আপনার", "সে", "তার", "তারা",
+        "ও", "এ", "এই", "ওই", "সেই", "এটা", "ওটা", "সেটা", "কোনটা", "কেউ", "কিছু", "সব",
+        "আছে", "আছি", "আছো", "আছেন", "ছিল", "ছিলাম", "হবে", "হয়", "হয়েছে", "হচ্ছে", "করবে", "করব", "করবো",
+        "করো", "করেন", "করছি", "করছে", "যাবো", "যাব", "যাবে", "যাও", "যান", "আসবো", "আসব", "দাও", "দেন", "বলো", "বলেন",
+        "না", "নাই", "নেই", "হ্যাঁ", "কি", "কী", "কেন", "কেমন", "কোথায়", "কখন", "কত", "কে",
+        "আর", "এবং", "কিন্তু", "তাই", "তো", "যে", "যদি", "তাহলে", "মানে", "শুধু", "আরো", "আরও", "খুব", "অনেক",
+        "সাথে", "সঙ্গে", "জন্য", "থেকে", "পরে", "আগে", "মধ্যে", "উপর", "নিচে", "কাছে",
+        "আজ", "আজকে", "কাল", "কালকে", "এখন", "তখন", "সকালে", "বিকালে", "রাতে", "দিন",
+        "ভাই", "আপু", "ভালো", "খারাপ", "কাজ", "বাসা", "বাড়ি", "অফিস", "অফিসে",
+    ]
+
+    /// Common English words as the Bangla model spells them. Used only to
+    /// fill a gap next to English already found, where Apple misheard ("so I
+    /// used to be late" for "সো আই উইল বি লেট"). Words that are also Bangla
+    /// (আর, না, কি, তো, সে, যে) are left out.
+    static let spelledEnglish: [String: String] = [
+        "আই": "I", "মি": "me", "মাই": "my", "ইউ": "you", "উই": "we", "দে": "they", "হি": "he", "শি": "she",
+        "ইট": "it", "ইটস": "it's", "দিস": "this", "দ্যাট": "that", "দ্য": "the", "অ্যান": "an",
+        "ইজ": "is", "অ্যাম": "am", "এম": "am", "ওয়াজ": "was", "বি": "be", "বিন": "been",
+        "হ্যাভ": "have", "হ্যাজ": "has", "উইল": "will", "উড": "would", "শুড": "should", "ক্যান": "can",
+        "কুড": "could", "ডু": "do", "ডোন্ট": "don't", "নট": "not", "টু": "to", "অফ": "of", "অন": "on",
+        "ইন": "in", "অ্যাট": "at", "ফর": "for", "উইথ": "with", "ফ্রম": "from", "বাই": "by",
+        "অ্যান্ড": "and", "বাট": "but", "সো": "so", "ইফ": "if", "দেন": "then", "অ্যাজ": "as",
+        "জাস্ট": "just", "অলসো": "also", "নাউ": "now", "হোয়াট": "what", "হাউ": "how", "হোয়েন": "when",
+        "ওকে": "okay", "ইয়েস": "yes", "প্লিজ": "please", "থ্যাংক": "thank",
+    ]
+
+    /// `guess`: an English spelling for a romanized word (the system spell
+    /// checker), used only for leftovers in an otherwise English dictation.
+    static func apply(heard: String, apple: [AppleWord], realEnglish: Set<String>,
+                      guess: (String) -> String? = { _ in nil }) -> Result {
+        let h = heard.split(whereSeparator: \.isWhitespace).map(String.init)
+        let n = h.count, m = apple.count
+        guard n > 0, m > 0 else { return Result(text: heard, englishWords: 0, totalWords: n) }
+        let hk = h.map { EnglishSpelling.key(BanglaRomanizer.apply(to: $0)) }
+        let ak = apple.map { EnglishSpelling.key($0.text) }
+
+        // Monotonic alignment by sound. Pairing one word with several costs
+        // extra, so Apple's stray word beside a match ("morning. I") is skipped.
+        struct Step { var i, j: Int; var span: (h: Int, a: Int, sim: Double)? }
+        var cost = Array(repeating: Array(repeating: Double.infinity, count: m + 1), count: n + 1)
+        var back = Array(repeating: Array(repeating: Step?.none, count: m + 1), count: n + 1)
+        cost[0][0] = 0
+        for i in 0...n {
+            for j in 0...m where cost[i][j] < .infinity {
+                func relax(_ ni: Int, _ nj: Int, _ c: Double, _ span: (Int, Int, Double)?) {
+                    if cost[i][j] + c < cost[ni][nj] { cost[ni][nj] = cost[i][j] + c; back[ni][nj] = Step(i: i, j: j, span: span) }
+                }
+                if i < n { relax(i + 1, j, 0.6, nil) }
+                if j < m { relax(i, j + 1, 0.6, nil) }
+                for (hn, an) in [(1, 1), (2, 1), (1, 2), (3, 1), (1, 3)] where i + hn <= n && j + an <= m {
+                    let s = EnglishSpelling.similarity(hk[i..<i + hn].joined(), ak[j..<j + an].joined())
+                    let size = max(hn, an)
+                    relax(i + hn, j + an, (1 - s) * Double(size) + 0.4 * Double(size - 1), (hn, an, s))
+                }
+            }
+        }
+        // One unit per heard word or group of heard words, in order; units
+        // nothing on Apple's side lined up with have an empty range there.
+        struct Unit { let h: Range<Int>; let a: Range<Int>; let sim: Double }
+        var units: [Unit] = []
+        var i = n, j = m
+        while i > 0 || j > 0, let step = back[i][j] {
+            if let span = step.span {
+                units.append(Unit(h: step.i..<step.i + span.h, a: step.j..<step.j + span.a, sim: span.sim))
+            } else if step.i < i {
+                units.append(Unit(h: step.i..<i, a: step.j..<step.j, sim: 0))
+            }
+            i = step.i; j = step.j
+        }
+        units.reverse()
+
+        func real(_ w: AppleWord) -> Bool {
+            let bare = w.text.trimmingCharacters(in: .punctuationCharacters).lowercased()
+            return realEnglish.contains(bare) || bare == "i" || bare == "a"
+        }
+        func conf(_ u: Unit) -> Double { apple[u.a].map(\.confidence).min() ?? 0 }
+        func isBangla(_ u: Unit) -> Bool { u.h.contains { banglaWords.contains(strip(h[$0])) } }
+        func appleSays(_ u: Unit, confidence: Double) -> Bool {
+            guard !u.a.isEmpty, !isBangla(u), u.sim >= minSimilarity, apple[u.a].allSatisfy(real) else { return false }
+            return conf(u) >= (u.a.count > 1 ? max(confidence, multiWordConfidence) : confidence)
+        }
+        /// Apple's sentence-final word, which it is unsure of even in English.
+        func endsSentence(_ u: Unit) -> Bool {
+            guard u.a.count == 1, let last = apple[u.a.lowerBound].text.last else { return false }
+            return u.a.upperBound == m || ".?!".contains(last)
+        }
+
+        // 1. Candidates; 2. keep runs that hold a clear English word, and
+        //    lone ones only when near-certain.
+        let candidate = units.map { appleSays($0, confidence: runConfidence) }
+        func anchor(_ k: Int) -> Bool { units[k].sim >= anchorSimilarity && conf(units[k]) >= anchorConfidence }
+        var english = [String?](repeating: nil, count: units.count)
+        var k = 0
+        while k < units.count {
+            guard candidate[k] else { k += 1; continue }
+            var end = k
+            while end + 1 < units.count, candidate[end + 1] { end += 1 }
+            let run = k...end
+            let keep = run.count > 1
+                ? run.contains(where: anchor)
+                : units[k].sim >= loneSimilarity && conf(units[k]) >= loneConfidence
+            if keep { for r in run { english[r] = apple[units[r].a].map(\.text).joined(separator: " ") } }
+            k = end + 1
+        }
+        // 3. Grow runs into neighbours Apple heard as English, or that are
+        //    common English words spelled in Bangla letters.
+        var grew = true
+        while grew {
+            grew = false
+            for k in units.indices where english[k] == nil {
+                let besideEnglish = (k > 0 && english[k - 1] != nil) || (k + 1 < units.count && english[k + 1] != nil)
+                guard besideEnglish else { continue }
+                let u = units[k]
+                if appleSays(u, confidence: growConfidence)
+                    || (endsSentence(u) && u.sim >= lastWordSimilarity && appleSays(u, confidence: lastWordConfidence)) {
+                    english[k] = apple[u.a].map(\.text).joined(separator: " ")
+                } else if u.h.allSatisfy({ spelledEnglish[strip(h[$0])] != nil }) {
+                    english[k] = u.h.map { spelledEnglish[strip(h[$0])]! + trail(h[$0]) }.joined(separator: " ")
+                } else { continue }
+                grew = true
+            }
+        }
+
+        // 4. Everything else English: a leftover is an English word Apple
+        //    missed ("প্রপারলি" after "working."), spelled back from its sound.
+        let leftovers = units.indices.filter { english[$0] == nil }
+        if !leftovers.isEmpty, leftovers.count * 5 <= units.count, !leftovers.contains(where: { isBangla(units[$0]) }) {
+            var spelled: [Int: String] = [:]
+            for k in leftovers {
+                let words = units[k].h.map { strip(h[$0]) }
+                let guesses = words.map { spelledEnglish[$0] ?? guess(BanglaRomanizer.apply(to: $0)) }
+                guard guesses.allSatisfy({ $0 != nil }) else { spelled = [:]; break }
+                spelled[k] = zip(guesses, units[k].h).map { $0! + trail(h[$1]) }.joined(separator: " ")
+            }
+            for (k, word) in spelled { english[k] = word }
+        }
+
+        let englishCount = units.indices.filter { english[$0] != nil }.reduce(0) { $0 + units[$1].h.count }
+        var out: [String] = []
+        for (k, u) in units.enumerated() {
+            if var word = english[k] {
+                // The Bangla model's sentence end belongs to the sentence.
+                let end = trail(h[u.h.upperBound - 1])
+                if end.contains("।") { word = word.trimmingCharacters(in: .punctuationCharacters) + end }
+                out.append(word)
+            } else {
+                out += h[u.h]
+            }
+        }
+        // Apple's sentence end is not one when the sentence goes on in
+        // lower case ("working. properly").
+        for k in out.indices.dropLast() where out[k + 1].first?.isLowercase == true {
+            while let last = out[k].last, ".?!".contains(last) { out[k].removeLast() }
+        }
+        if let first = out.first, let c = first.first, c.isLowercase { out[0] = c.uppercased() + first.dropFirst() }
+        return Result(text: out.joined(separator: " "), englishWords: englishCount, totalWords: n)
+    }
+
+    private static func strip(_ w: String) -> String { w.trimmingCharacters(in: .punctuationCharacters.union(CharacterSet(charactersIn: "।"))) }
+    private static func trail(_ w: String) -> String { String(w.reversed().prefix { ".,!?;:।".contains($0) }.reversed()) }
+}
+
 // MARK: - Banglish romanization
 
 /// Turns Bangla script into the romanized Banglish people actually type

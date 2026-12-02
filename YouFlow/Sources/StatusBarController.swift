@@ -22,6 +22,10 @@ protocol StatusInfoProvider: AnyObject {
     var availableUpdate: UpdateChecker.Release? { get }
     /// Opens the file picker for a voice note.
     func transcribeFileRequested()
+    /// The language shortcut's keys, nil when it is off.
+    var languageShortcutCombo: GlobalShortcut.Combo? { get }
+    /// Steps to the next language, as the shortcut does.
+    func nextLanguageRequested()
 }
 
 /// Owns the NSStatusItem: a small mic glyph plus the status menu described in
@@ -182,6 +186,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             item.state = provider.dictationLanguage == language ? .on : .off
             menu.addItem(item)
         }
+        let next = NSMenuItem(title: "Next Language", action: #selector(nextLanguageClicked),
+                              keyEquivalent: provider.languageShortcutCombo?.keyEquivalent ?? "")
+        next.keyEquivalentModifierMask = provider.languageShortcutCombo?.modifierMask ?? []
+        next.target = self
+        menu.addItem(next)
 
         menu.addItem(.separator())
 
@@ -305,6 +314,10 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func pasteLastClicked() {
         provider?.pasteLastDictationRequested()
+    }
+
+    @objc private func nextLanguageClicked() {
+        provider?.nextLanguageRequested()
     }
 
     @objc private func languageClicked(_ sender: NSMenuItem) {

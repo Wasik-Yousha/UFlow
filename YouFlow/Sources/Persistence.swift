@@ -600,6 +600,7 @@ final class AppSettings: ObservableObject {
         static let keepRecordings = "history.keepRecordings"
         static let dropPadding = "cleanup.dropPadding"
         static let polishCleanup = "cleanup.polish"
+        static let languageShortcut = "shortcut.language"
     }
 
     private let defaults = UserDefaults.standard
@@ -617,6 +618,11 @@ final class AppSettings: ObservableObject {
     @Published var backend: BackendPreference { didSet { defaults.set(backend.rawValue, forKey: Key.backend) } }
     @Published var language: SpeechLanguage { didSet { defaults.set(language.rawValue, forKey: Key.language) } }
     @Published var showMenuBarItem: Bool { didSet { defaults.set(showMenuBarItem, forKey: Key.menuBar) } }
+
+    /// The global shortcut that steps to the next dictation language.
+    @Published var languageShortcut: LanguageShortcut {
+        didSet { defaults.set(languageShortcut.rawValue, forKey: Key.languageShortcut) }
+    }
 
     /// The microphone to record from, by CoreAudio device UID; nil follows
     /// the system default. Applied at the start of each recording.
@@ -700,6 +706,8 @@ final class AppSettings: ObservableObject {
         soundEnabled = defaults.object(forKey: Key.sound) as? Bool ?? true
         showMenuBarItem = defaults.object(forKey: Key.menuBar) as? Bool ?? true
         microphoneUID = defaults.string(forKey: AudioInput.preferenceKey)
+        languageShortcut = defaults.string(forKey: Key.languageShortcut)
+            .flatMap(LanguageShortcut.init(rawValue:)) ?? .default
         learnFromCorrections = defaults.object(forKey: Key.learnFromCorrections) as? Bool ?? false
         cleanupEnabled = defaults.object(forKey: Key.cleanupEnabled) as? Bool ?? true
         formatForApp = defaults.object(forKey: Key.formatForApp) as? Bool ?? true

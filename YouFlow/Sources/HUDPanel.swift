@@ -457,3 +457,91 @@ extension HUDPanelController {
     }
 }
 #endif
+
+
+// MARK: - Notice
+
+/// A small message that floats up near the bottom of the screen for a moment,
+/// e.g. "Language: Bangla" after the language shortcut. Same focus-safety
+/// rules as the HUD: non-activating, never key, ignores the mouse.
+@MainActor
+final class NoticePanelController {
+    private let panel: HUDPanel
+    private let model = NoticeModel()
+    private var hideTask: Task<Void, Never>?
+
+    init() {
+        let panel = HUDPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 44),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hidesOnDeactivate = false
+        panel.level = .floating
+        panel.hasShadow = true
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        panel.ignoresMouseEvents = true
+        panel.alphaValue = 0
+        panel.contentView = NSHostingView(rootView: NoticeView(model: model))
+        self.panel = panel
+    }
+
+    /// Shows `title` (and a smaller `detail`) for about 1.6 seconds.
+    func show(_ title: String, detail: String? = nil) {
+        model.title = title
+        model.detail = detail
+        let size = (panel.contentView as? NSHostingView<NoticeView>)?.fittingSize ?? NSSize(width: 320, height: 44)
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let frame = screen?.visibleFrame {
+            // Above where the recording HUD sits, so the two never overlap.
+            panel.setFrame(NSRect(x: frame.midX - size.width / 2, y: frame.minY + 100,
+                                  width: size.width, height: size.height), display: true)
+        }
+        hideTask?.cancel()
+        panel.orderFrontRegardless()
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 1
+        }
+        hideTask = Task { [panel] in
+            try? await Task.sleep(for: .milliseconds(1600))
+            guard !Task.isCancelled else { return }
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.25
+                panel.animator().alphaValue = 0
+            }, completionHandler: nil)
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled else { return }
+            panel.orderOut(nil)
+        }
+    }
+}
+
+@MainActor
+private final class NoticeModel: ObservableObject {
+    @Published var title = ""
+    @Published var detail: String?
+}
+
+/// The notice: one line on the deck's panel face, like the HUD.
+private struct NoticeView: View {
+    @ObservedObject var model: NoticeModel
+
+    var body: some View {
+        VStack(spacing: 2) {
+            Text(model.title)
+                .tokType(Tok.T.term)
+                .foregroundStyle(Tok.C.accent)
+            if let detail = model.detail {
+                Text(detail)
+                    .tokType(Tok.T.caption)
+                    .foregroundStyle(Tok.C.textSecondary)
+            }
+        }
+        .padding(.horizontal, Tok.S.s16)
+        .padding(.vertical, Tok.S.s8)
+        .background(Tok.C.panelFace, in: RoundedRectangle(cornerRadius: Tok.R.panel, style: .continuous))
+        .emboss(Tok.R.panel)
+        .fixedSize()
+    }
+}

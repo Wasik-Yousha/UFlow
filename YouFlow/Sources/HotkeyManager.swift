@@ -85,8 +85,13 @@ final class HotkeyManager {
         /// Settings. Same as `displayName` on an Apple keyboard.
         var keyCapName: String {
             guard let caps = KeyCaps.current() else { return displayName }
-            let mods = modifiers.compactMap(Self.modifierKey).sorted { $0.order < $1.order }
+            // In the order Windows writes them: Ctrl, Windows, Alt, Shift.
+            func rank(_ cap: String) -> Int {
+                ["Fn", "Ctrl", "Windows", "Alt", "Shift"].firstIndex { cap.hasSuffix($0) } ?? 9
+            }
+            let mods = modifiers.compactMap(Self.modifierKey)
                 .map { caps.names[$0.code] ?? $0.name }
+                .sorted { rank($0) < rank($1) }
             return (mods + [key.map(Self.keyName)].compactMap { $0 }).joined(separator: " + ")
         }
 
@@ -655,16 +660,32 @@ final class GlobalShortcut {
         )
     }
 
-    private let combo: Combo
+    private var combo: Combo
     private let action: () -> Void
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
     /// Tells our hot key apart from any other one this process registers.
-    private let hotKeyID = EventHotKeyID(signature: 0x55466C77 /* 'UFlw' */, id: 1)
+    private let hotKeyID: EventHotKeyID
 
-    init(_ combo: Combo, action: @escaping () -> Void) {
+    /// `id`: unique per shortcut in this process (1 is paste-last).
+    init(_ combo: Combo, id: UInt32 = 1, action: @escaping () -> Void) {
         self.combo = combo
         self.action = action
+        hotKeyID = EventHotKeyID(signature: 0x55466C77 /* 'UFlw' */, id: id)
+    }
+
+    /// Switches to another key combination, or none.
+    @discardableResult
+    func change(to newCombo: Combo?) -> Bool {
+        unregister()
+        guard let newCombo else { return true }
+        combo = newCombo
+        return register()
+    }
+
+    func unregister() {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        hotKey = nil
     }
 
     /// Returns false (and logs) when another app already owns the combo.
@@ -960,5 +981,73 @@ enum KeyCaps {
             found.append((property("Product") as? String ?? "your keyboard", vendor, product))
         }
         return found
+    }
+}
+
+// MARK: - Language shortcut
+
+/// The global shortcut that steps to the next dictation language.
+enum LanguageShortcut: String, CaseIterable {
+    case off
+    case controlOptionL, controlShiftL, optionShiftL, commandShiftL, controlOptionSpace
+
+    static let `default` = LanguageShortcut.controlOptionL
+
+    /// The Mac modifier keys and the key, as UFlow sees them.
+    private var keys: (modifiers: [Int], key: Int)? {
+        switch self {
+        case .off: nil
+        case .controlOptionL: ([kVK_Control, kVK_Option], kVK_ANSI_L)
+        case .controlShiftL: ([kVK_Control, kVK_Shift], kVK_ANSI_L)
+        case .optionShiftL: ([kVK_Option, kVK_Shift], kVK_ANSI_L)
+        case .commandShiftL: ([kVK_Command, kVK_Shift], kVK_ANSI_L)
+        case .controlOptionSpace: ([kVK_Control, kVK_Option], kVK_Space)
+        }
+    }
+
+    var combo: GlobalShortcut.Combo? {
+        guard let keys else { return nil }
+        var carbon = 0
+        var mask: NSEvent.ModifierFlags = []
+        var symbol = ""
+        for (code, bit, flag, glyph) in [(kVK_Control, controlKey, NSEvent.ModifierFlags.control, "\u{2303}"),
+                                         (kVK_Option, optionKey, .option, "\u{2325}"),
+                                         (kVK_Shift, shiftKey, .shift, "\u{21E7}"),
+                                         (kVK_Command, cmdKey, .command, "\u{2318}")] where keys.modifiers.contains(code) {
+            carbon |= bit
+            mask.insert(flag)
+            symbol += glyph
+        }
+        let space = keys.key == kVK_Space
+        return GlobalShortcut.Combo(keyCode: { UInt32(keys.key) }, carbonModifiers: UInt32(carbon),
+                                    symbol: symbol + (space ? "Space" : "L"),
+                                    keyEquivalent: space ? " " : "l", modifierMask: mask)
+    }
+
+    /// As printed on the keyboard in use: "Windows + Alt + L" on a PC
+    /// keyboard with Control and Command swapped, "Control + Option + L" on a Mac's.
+    var name: String {
+        guard let keys else { return "Off" }
+        return HotkeyManager.Trigger(modifiers: keys.modifiers, key: keys.key).keyCapName
+    }
+
+    /// Shares keys with the dictation hotkey, so pressing it starts a
+    /// dictation first (which the switch then drops).
+    func overlaps(_ hotkey: HotkeyManager.Trigger) -> Bool {
+        guard let keys, hotkey.key == nil else { return false }
+        let flags = Set(keys.modifiers.compactMap { HotkeyManager.Trigger.modifierKey($0)?.flag.rawValue })
+        let held = Set(hotkey.modifiers.compactMap { HotkeyManager.Trigger.modifierKey($0)?.flag.rawValue })
+        return !held.isEmpty && held.isSubset(of: flags)
+    }
+
+    /// Why a choice may not work; nil when there's nothing to say.
+    var caution: String? {
+        switch self {
+        case .controlOptionSpace:
+            "macOS uses this to switch keyboard input source. Turn that off in System Settings → Keyboard → Keyboard Shortcuts → Input Sources, or pick another."
+        case .commandShiftL:
+            "Some apps use this themselves (VS Code: select all matches); UFlow takes it over everywhere."
+        default: nil
+        }
     }
 }
