@@ -1,3 +1,4 @@
+import Network
 import AppKit
 import Carbon.HIToolbox
 import AVFAudio
@@ -315,6 +316,30 @@ final class AppState: ObservableObject, StatusInfoProvider {
         }
     }
 
+    /// Watches for the network to come back after a model download gave up
+    /// offline, then prepares again once — the download resumes by itself.
+    private var onlineWatcher: NWPathMonitor?
+
+    private func retryWhenOnline() {
+        guard onlineWatcher == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor in
+                guard let self, let watcher = self.onlineWatcher else { return }
+                watcher.cancel()
+                self.onlineWatcher = nil
+                // Wi-Fi without real internet (a login page) reports
+                // "satisfied" at once: pause so retries don't spin.
+                try? await Task.sleep(for: .seconds(30))
+                Log.speech.info("Back online — resuming model download")
+                await self.prepareEngineIfPossible()
+            }
+        }
+        onlineWatcher = monitor
+        monitor.start(queue: DispatchQueue(label: "uflow.online"))
+    }
+
     private func prepareEngineIfPossible() async {
         let requested = settings.language
         preparesInFlight += 1
@@ -336,7 +361,12 @@ final class AppState: ObservableObject, StatusInfoProvider {
         } catch {
             guard settings.language == requested else { return }
             enginePrepared = false
-            engineDetailText = "Engine unavailable — \(error.localizedDescription)"
+            if case SpeechEngineError.offline = error {
+                engineDetailText = error.localizedDescription
+                retryWhenOnline()
+            } else {
+                engineDetailText = "Engine unavailable — \(error.localizedDescription)"
+            }
             switch state {
             case .initializing, .unavailable: state = .unavailable(error.localizedDescription)
             default: break

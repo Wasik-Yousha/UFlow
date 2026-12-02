@@ -71,6 +71,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         CorrectionEngine.selfCheck()
         if CommandLine.arguments.contains("--self-check") { NSApp.terminate(nil); return }
+        if let flag = CommandLine.arguments.firstIndex(of: "--download-test"), flag + 1 < CommandLine.arguments.count,
+           let url = URL(string: CommandLine.arguments[flag + 1]) {
+            Task {
+                print("bangla:  \(await DownloadTest.bangla(url))")
+                print("cleanup: \(await DownloadTest.cleanup(url))")
+                exit(0)
+            }
+            return
+        }
         if CommandLine.arguments.contains("--hotkey-selftest") {
             Task { @MainActor in exit(await HotkeyManager.selfTest() ? 0 : 1) }
             return

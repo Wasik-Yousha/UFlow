@@ -174,6 +174,11 @@ enum SpeechEngineError: LocalizedError {
     case sessionAlreadyActive
     case microphoneFormatUnavailable
     case noMicrophone
+    /// A model download couldn't reach the internet, even after retrying.
+    case offline
+    /// macOS 14–15: Apple's recognizer exists but hasn't downloaded its
+    /// on-device English model (that happens when Dictation is first used).
+    case onDeviceEnglishMissing
     case audioStartFailed(String)
     case analysisFailed(String)
     case speechPermissionDenied
@@ -189,6 +194,10 @@ enum SpeechEngineError: LocalizedError {
         case .sessionAlreadyActive: return "A dictation session is already running."
         case .microphoneFormatUnavailable:
             return "The microphone isn't responding. Unplug it and plug it back in, or pick another one in System Settings → Sound → Input."
+        case .onDeviceEnglishMissing:
+            return "macOS hasn't downloaded its on-device English yet. Turn on Dictation once in System Settings → Keyboard → Dictation, wait a minute for the download, then dictate again."
+        case .offline:
+            return "No internet connection. The download continues by itself when you're back online."
         case .noMicrophone:
             return "No microphone connected. Mac mini, Mac Studio and Mac Pro have no built-in mic: plug in a USB mic or headset, or connect AirPods, then try again."
         case .audioStartFailed(let detail): return "Could not start audio capture: \(detail)"
@@ -653,10 +662,12 @@ actor SpeechEngine {
             SFSpeechRecognizer.requestAuthorization { done.resume(returning: $0) }
         }
         guard status == .authorized else { throw SpeechEngineError.speechPermissionDenied }
-        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
-              recognizer.supportsOnDeviceRecognition else {
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else {
             throw SpeechEngineError.localeUnsupported
         }
+        // Exists but can't run locally yet: say how to get the model rather
+        // than a dead-end "not supported". Checked again on the next dictation.
+        guard recognizer.supportsOnDeviceRecognition else { throw SpeechEngineError.onDeviceEnglishMissing }
         legacyRecognizer = recognizer
         resolvedLocale = recognizer.locale
         Log.speech.info("Using SFSpeechRecognizer on-device (pre-macOS 26)")
