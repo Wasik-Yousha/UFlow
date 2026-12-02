@@ -1,4 +1,5 @@
 import AVFAudio
+import AudioToolbox
 import AppKit
 import CoreAudio
 import CoreMedia
@@ -442,20 +443,9 @@ actor SpeechEngine {
 
     private static let armTimeout: Duration = .seconds(5)
 
-    /// Whether the system's default input device is a Bluetooth one.
+    /// Whether the microphone UFlow records from is a Bluetooth one.
     static func defaultInputIsBluetooth() -> Bool {
-        var device = AudioDeviceID(0)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr
-        else { return false }
-        var transport = UInt32(0)
-        size = UInt32(MemoryLayout<UInt32>.size)
-        address.mSelector = kAudioDevicePropertyTransportType
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr else { return false }
-        return transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        AudioInput.selected()?.isBluetooth ?? false
     }
 
     /// The armed capture if there is one, else a fresh one.
@@ -1454,34 +1444,133 @@ actor SpeechEngine {
 
 // MARK: - Audio tap helpers
 
-/// The system's default input device, as CoreAudio sees it.
+/// The microphones CoreAudio can see, and the one UFlow records from: the
+/// one picked in Settings when it is connected, otherwise the system default.
 enum AudioInput {
-    /// The default input's name, or nil when the Mac has no microphone at all
-    /// (a Mac mini, Mac Studio or Mac Pro with nothing plugged in).
-    static func current() -> String? {
-        var device = AudioDeviceID(0)
+    struct Device: Identifiable, Hashable, Sendable {
+        let id: AudioDeviceID
+        /// Stable across reboots and reconnections; what Settings saves.
+        let uid: String
+        let name: String
+        let isBluetooth: Bool
+    }
+
+    /// UserDefaults key for the chosen device's UID; absent = system default.
+    /// Read straight from UserDefaults (thread-safe) because the capture is
+    /// started off the main actor.
+    static let preferenceKey = "audio.inputDevice"
+
+    static var preferredUID: String? { UserDefaults.standard.string(forKey: preferenceKey) }
+
+    /// Every device that can record, in CoreAudio's order.
+    static func all() -> [Device] {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr
+        else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &ids) == noErr
+        else { return [] }
+        return ids.compactMap(device)
+    }
+
+    /// The system's default input, if it can record.
+    static func systemDefault() -> Device? {
+        var id = AudioDeviceID(0)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
                                                  mScope: kAudioObjectPropertyScopeGlobal,
                                                  mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
-              device != kAudioObjectUnknown else { return nil }
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &id) == noErr,
+              id != kAudioObjectUnknown else { return nil }
+        return device(id)
+    }
 
-        // A device with no input streams can't record, whatever it's called.
-        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
-                                             mScope: kAudioObjectPropertyScopeInput,
-                                             mElement: kAudioObjectPropertyElementMain)
-        size = 0
-        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+    /// The microphone picked in Settings, when it is connected.
+    static func chosen() -> Device? {
+        guard let uid = preferredUID else { return nil }
+        return all().first { $0.uid == uid }
+    }
 
-        address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+    /// What a recording uses: the chosen mic, or the system default when none
+    /// is chosen or the chosen one is unplugged. Nil: no microphone at all.
+    static func selected() -> Device? { chosen() ?? systemDefault() }
+
+    /// The selected input's name, or nil when the Mac has no microphone at all
+    /// (a Mac mini, Mac Studio or Mac Pro with nothing plugged in).
+    static func current() -> String? { selected()?.name }
+
+    /// Points an engine's input node at the chosen mic. Without a choice (or
+    /// with it unplugged) the node keeps following the system default.
+    static func applyChoice(to input: AVAudioInputNode) {
+        guard let device = chosen(), device.id != systemDefault()?.id, let unit = input.audioUnit else { return }
+        var id = device.id
+        let status = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+        if status != noErr {
+            Log.speech.error("Could not switch to \(device.name, privacy: .public) (\(status, privacy: .public)); using the system default")
+        }
+    }
+
+    /// A device's details, or nil when it has no input streams.
+    private static func device(_ id: AudioDeviceID) -> Device? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioObjectPropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let name = string(id, kAudioObjectPropertyName) ?? "Microphone"
+        let uid = string(id, kAudioDevicePropertyDeviceUID) ?? "\(id)"
+        var transport = UInt32(0)
+        size = UInt32(MemoryLayout<UInt32>.size)
+        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
                                              mScope: kAudioObjectPropertyScopeGlobal,
                                              mElement: kAudioObjectPropertyElementMain)
-        var name: Unmanaged<CFString>?
-        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
-        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr,
-              let name else { return "Microphone" }
-        return name.takeRetainedValue() as String
+        _ = AudioObjectGetPropertyData(id, &address, 0, nil, &size, &transport)
+        let bluetooth = transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE
+        return Device(id: id, uid: uid, name: name, isBluetooth: bluetooth)
+    }
+
+    private static func string(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+}
+
+/// The input device list for Settings, kept current as microphones are
+/// plugged in, unplugged or the system default changes.
+@MainActor
+final class InputDeviceList: ObservableObject {
+    /// One list for the whole app: its CoreAudio listeners live as long as it.
+    static let shared = InputDeviceList()
+
+    @Published private(set) var devices: [AudioInput.Device] = AudioInput.all()
+    @Published private(set) var systemDefault: AudioInput.Device? = AudioInput.systemDefault()
+
+    private let selectors = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultInputDevice]
+    private var listener: AudioObjectPropertyListenerBlock?
+
+    private init() {
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.refresh() }
+        }
+        self.listener = listener
+        for selector in selectors {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                                     mElement: kAudioObjectPropertyElementMain)
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, .main, listener)
+        }
+    }
+
+    func refresh() {
+        devices = AudioInput.all()
+        systemDefault = AudioInput.systemDefault()
     }
 }
 
@@ -1528,6 +1617,7 @@ final class MicCapture: @unchecked Sendable {
         // surface as the cryptic "input format is unavailable".
         guard AudioInput.current() != nil else { throw SpeechEngineError.noMicrophone }
         let input = engine.inputNode
+        AudioInput.applyChoice(to: input)
         format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw AudioInput.current() == nil ? SpeechEngineError.noMicrophone
@@ -1560,6 +1650,7 @@ final class MicCapture: @unchecked Sendable {
 
         let input = engine.inputNode
         input.removeTap(onBus: 0)
+        AudioInput.applyChoice(to: input)
         let device = input.inputFormat(forBus: 0)
         guard device.sampleRate > 0, device.channelCount > 0 else {
             Log.speech.error("Input device changed to one with no usable format; capture stopped")

@@ -237,7 +237,7 @@ final class AppState: ObservableObject, StatusInfoProvider {
         controller.install(provider: self)
     }
 
-    var hotkeyDescription: String { settings.hotkey.displayName }
+    var hotkeyDescription: String { settings.hotkey.keyCapName }
 
     /// Whether the key listener is running (it needs Input Monitoring).
     var hotkeyInstalled: Bool { hotkeyManager.isInstalled }

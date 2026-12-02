@@ -52,9 +52,8 @@ struct SettingsView: View {
                 Text("Shortcut")
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(app.settings.hotkey == .default
-                         ? "Hold Fn, talk, let go. No Fn key on your keyboard? Choose Right Option."
-                         : app.settings.effectiveHotkeyMode.detail)
+                    Text(ShortcutHelp.note(app.settings))
+                    if let caps = KeyCaps.current() { Text(ShortcutHelp.keyboardNote(caps)) }
                     HotkeyRecorder()
                 }
                 .foregroundStyle(.secondary)
@@ -92,6 +91,7 @@ struct SettingsView: View {
             CleanupSection(cleanup: app.cleanup)
 
             Section {
+                MicrophonePicker()
                 Toggle("Sounds", isOn: Binding(
                     get: { app.settings.soundEnabled },
                     set: { app.settings.soundEnabled = $0 }
@@ -615,9 +615,10 @@ private struct ShortcutModule: View {
                                  options: [(.hold, "Hold"), (.toggle, "Tap")]) { app.settings.hotkeyMode = $0 }
                 }
             }
-            DeckNote(text: app.settings.hotkey == .default
-                     ? "Hold Fn, talk, let go. No Fn key on your keyboard? Choose Right Option."
-                     : app.settings.effectiveHotkeyMode.detail)
+            DeckNote(text: ShortcutHelp.note(app.settings))
+            if let caps = KeyCaps.current() {
+                DeckNote(text: ShortcutHelp.keyboardNote(caps), tint: Tok.C.textTertiary)
+            }
             HStack(spacing: Tok.S.s8) {
                 if recording {
                     Text("Press your shortcut\u{2026}")
@@ -753,6 +754,7 @@ private struct GeneralModule: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Tok.S.s8) {
+            MicrophoneRow()
             DeckRow(label: "Sounds") {
                 DeckSwitch(isOn: Binding(get: { app.settings.soundEnabled }, set: { app.settings.soundEnabled = $0 }))
             }
@@ -767,6 +769,103 @@ private struct GeneralModule: View {
             }
             DeckNote(text: "\(GlobalShortcut.Combo.pasteLast.symbol) pastes your last dictation again. Nothing you say leaves this Mac.")
         }
+    }
+}
+
+/// Which microphone to record from. "System default" follows System
+/// Settings → Sound; a chosen mic that is unplugged falls back to it.
+private struct MicrophoneRow: View {
+    @EnvironmentObject private var app: AppState
+    @ObservedObject private var list = InputDeviceList.shared
+
+    var body: some View {
+        let choice = app.settings.microphoneUID
+        VStack(alignment: .leading, spacing: Tok.S.s4) {
+            DeckRow(label: "Microphone") {
+                DeckMenu(value: choice,
+                         options: [nil] + list.devices.map(\.uid) + (missing ? [choice] : []),
+                         name: name) { uid in
+                    SoundKit.play(.tabSwitch)
+                    app.settings.microphoneUID = uid
+                }
+            }
+            DeckNote(text: MicrophoneChoice.note(choice: choice, list: list),
+                     tint: missing || list.devices.isEmpty ? Tok.C.engineTag : Tok.C.textSecondary)
+        }
+        .onAppear { list.refresh() }
+    }
+
+    /// The saved mic isn't plugged in right now.
+    private var missing: Bool {
+        guard let uid = app.settings.microphoneUID else { return false }
+        return !list.devices.contains { $0.uid == uid }
+    }
+
+    private func name(_ uid: String?) -> String { MicrophoneChoice.name(uid, list: list) }
+}
+
+/// The same choice as `MicrophoneRow`, as a standard picker for the ⌘, window.
+private struct MicrophonePicker: View {
+    @EnvironmentObject private var app: AppState
+    @ObservedObject private var list = InputDeviceList.shared
+
+    var body: some View {
+        let choice = app.settings.microphoneUID
+        let missing = choice.map { uid in !list.devices.contains { $0.uid == uid } } ?? false
+        Picker("Microphone", selection: Binding(
+            get: { app.settings.microphoneUID },
+            set: { app.settings.microphoneUID = $0 }
+        )) {
+            Text("System default").tag(String?.none)
+            ForEach(list.devices) { device in
+                Text(device.name).tag(Optional(device.uid))
+            }
+            if missing { Text("Not connected").tag(choice) }
+        }
+        Text(MicrophoneChoice.note(choice: choice, list: list))
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .onAppear { list.refresh() }
+    }
+}
+
+/// Shortcut wording for both Settings views.
+@MainActor
+enum ShortcutHelp {
+    static func note(_ settings: AppSettings) -> String {
+        guard settings.hotkey == .default else { return settings.effectiveHotkeyMode.detail }
+        guard KeyCaps.current() != nil else {
+            return "Hold Fn, talk, let go. No Fn key on your keyboard? Choose Right Option."
+        }
+        return "A PC keyboard has no Fn key the Mac can see. Choose Right Alt, or Hold Windows and press Space."
+    }
+
+    /// Why the names differ from a Mac's: the keys are named as printed.
+    static func keyboardNote(_ caps: KeyCaps.Info) -> String {
+        let named = "Key names match your \(caps.keyboard), with the Mac name in brackets."
+        return caps.swapsControlCommand
+            ? named + " Ctrl and Windows are swapped in System Settings → Keyboard → Keyboard Shortcuts → Modifier Keys, so your Ctrl keys act as Command."
+            : named + " The Windows key acts as Command."
+    }
+}
+
+/// Microphone wording for both Settings views.
+@MainActor
+enum MicrophoneChoice {
+    static func name(_ uid: String?, list: InputDeviceList) -> String {
+        guard let uid else { return "System default" }
+        return list.devices.first { $0.uid == uid }?.name ?? "Not connected"
+    }
+
+    static func note(choice: String?, list: InputDeviceList) -> String {
+        guard !list.devices.isEmpty else {
+            return "No microphone connected. Mac mini, Mac Studio and Mac Pro have no built-in mic: plug one in."
+        }
+        let fallback = list.systemDefault?.name ?? "none"
+        if let choice, !list.devices.contains(where: { $0.uid == choice }) {
+            return "Your chosen mic isn't connected. Using \(fallback) until it is."
+        }
+        return choice == nil ? "Follows System Settings → Sound. Now: \(fallback)." : "Used for every dictation, whatever System Settings says."
     }
 }
 
