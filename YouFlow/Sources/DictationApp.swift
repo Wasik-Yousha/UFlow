@@ -71,6 +71,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         CorrectionEngine.selfCheck()
         if CommandLine.arguments.contains("--self-check") { NSApp.terminate(nil); return }
+        if let flag = CommandLine.arguments.firstIndex(of: "--update-now"), flag + 1 < CommandLine.arguments.count {
+            // Runs the one-click update to that release on this very bundle.
+            let version = CommandLine.arguments[flag + 1]
+            InAppUpdater.shared.install(.init(version: version,
+                page: URL(string: "https://github.com/Wasik-Yousha/UFlow/releases/tag/v\(version)")!))
+        }
         if let flag = CommandLine.arguments.firstIndex(of: "--icon-test"), flag + 1 < CommandLine.arguments.count {
             StatusBarController.renderIconTest(to: CommandLine.arguments[flag + 1])
             exit(0)
