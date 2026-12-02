@@ -277,10 +277,12 @@ private struct SettingsButton: View {
     }
 }
 
-/// "UFlow 1.5.3 is ready" under the tabs, with Install and Later.
+/// "UFlow 1.5.3 is ready" under the tabs: one click updates in place and
+/// the strip shows the progress until UFlow reopens.
 private struct UpdateStrip: View {
     let update: UpdateChecker.Release
     let later: () -> Void
+    @ObservedObject private var updater = InAppUpdater.shared
 
     var body: some View {
         HStack(spacing: Tok.S.s12) {
@@ -291,13 +293,20 @@ private struct UpdateStrip: View {
             Text("UFlow \(update.version) is ready")
                 .tokType(Tok.T.tab)
                 .foregroundStyle(Tok.C.textPrimary)
-            Text("Installs in about a minute. Settings and permissions stay.")
+            Text(updater.phase == .idle ? "One click: UFlow updates and reopens. Settings and permissions stay."
+                                        : updater.phase.label)
                 .tokType(Tok.T.caption)
                 .foregroundStyle(Tok.C.textSecondary)
             Spacer()
-            TokTextButton(title: "Later", tint: Tok.C.textSecondary, sound: .tabSwitch, action: later)
-            TokTextButton(title: "Install", sound: .tabSwitch, bordered: true) {
-                UpdateInstaller.install(fallback: update.page)
+            if case .downloading(let fraction) = updater.phase {
+                ProgressView(value: fraction).frame(width: 140).tint(Tok.C.accent)
+            } else if updater.phase == .installing {
+                ProgressView().controlSize(.small)
+            } else {
+                TokTextButton(title: "Later", tint: Tok.C.textSecondary, sound: .tabSwitch, action: later)
+                TokTextButton(title: "Update now", sound: .tabSwitch, bordered: true) {
+                    InAppUpdater.shared.install(update)
+                }
             }
         }
         .padding(.horizontal, Tok.S.s16)

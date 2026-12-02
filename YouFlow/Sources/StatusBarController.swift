@@ -143,8 +143,9 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         }
 
         if let update = provider.availableUpdate {
-            let item = NSMenuItem(title: "Update Available: UFlow \(update.version)…",
-                                  action: #selector(updateClicked(_:)), keyEquivalent: "")
+            let busy = InAppUpdater.shared.phase.isBusy
+            let item = NSMenuItem(title: busy ? InAppUpdater.shared.phase.label : "Update to UFlow \(update.version)",
+                                  action: busy ? nil : #selector(updateClicked(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = update.page
             item.image = NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
@@ -244,8 +245,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     /// Opened") because it isn't notarized; curl sets no such flag. Falls
     /// back to the release page if Terminal can't be opened.
     @objc private func updateClicked(_ sender: NSMenuItem) {
-        guard let page = sender.representedObject as? URL else { return }
-        UpdateInstaller.install(fallback: page)
+        guard let update = provider?.availableUpdate else { return }
+        InAppUpdater.shared.install(update)
     }
 
     @objc private func soundSettingsClicked() {
@@ -321,9 +322,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 /// Runs scripts/install.sh from GitHub in Terminal: it quits this copy,
 /// installs the latest release to /Applications and opens it again.
 enum UpdateInstaller {
-    /// The one install action every update prompt uses (menu, window strip,
-    /// notification): the installer in Terminal, or the release page if
-    /// Terminal can't be opened.
+    /// The Terminal installer, or the release page if Terminal can't be
+    /// opened. The backup for `InAppUpdater`, which normally does it all.
     @MainActor static func install(fallback page: URL) {
         if !runInTerminal() { NSWorkspace.shared.open(page) }
     }
@@ -353,10 +353,10 @@ import UserNotifications
 final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sendable {
     static let shared = UpdateNotifier()
     private static let notifiedKey = "updates.notifiedVersion"
-    private var page: URL?
+    private var release: UpdateChecker.Release?
 
     @MainActor func announce(_ release: UpdateChecker.Release) {
-        page = release.page
+        self.release = release
         guard UserDefaults.standard.string(forKey: Self.notifiedKey) != release.version else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
@@ -364,7 +364,7 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @uncheck
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = "UFlow \(release.version) is available"
-            content.body = "Click to install. It takes about a minute; your settings and permissions stay."
+            content.body = "Click to update. UFlow reopens by itself; your settings and permissions stay."
             content.sound = .default
             center.add(UNNotificationRequest(identifier: "uflow.update.\(release.version)", content: content, trigger: nil))
             DispatchQueue.main.async { UserDefaults.standard.set(release.version, forKey: Self.notifiedKey) }
@@ -374,7 +374,7 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @uncheck
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler done: @escaping () -> Void) {
         DispatchQueue.main.async {
-            if let page = self.page { UpdateInstaller.install(fallback: page) }
+            if let release = self.release { InAppUpdater.shared.install(release) }
             done()
         }
     }
@@ -382,5 +382,201 @@ final class UpdateNotifier: NSObject, UNUserNotificationCenterDelegate, @uncheck
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
         done([.banner, .sound])
+    }
+}
+
+/// One-click update: downloads the release's .dmg, checks it against the
+/// published SHA-256 and against this app's own code signature, swaps the
+/// app in place and reopens it. No Terminal, no Gatekeeper prompt (a file
+/// this app downloads carries no quarantine flag), and the same signature
+/// keeps every permission. Anything unexpected falls back to the Terminal
+/// installer, so an update is never a dead end.
+@MainActor
+final class InAppUpdater: ObservableObject {
+    static let shared = InAppUpdater()
+
+    enum Phase: Equatable {
+        case idle
+        case downloading(Double)
+        case installing
+        case failed(String)
+
+        var isBusy: Bool {
+            switch self {
+            case .downloading, .installing: true
+            default: false
+            }
+        }
+
+        var label: String {
+            switch self {
+            case .idle: ""
+            case .downloading(let f): "Downloading update\u{2026} \(Int(f * 100))%"
+            case .installing: "Installing \u{2014} UFlow will reopen"
+            case .failed(let why): why
+            }
+        }
+    }
+
+    @Published private(set) var phase: Phase = .idle
+
+    private static let repo = "https://github.com/Wasik-Yousha/UFlow/releases/download"
+
+    func install(_ release: UpdateChecker.Release) {
+        guard !phase.isBusy else { return }
+        phase = .downloading(0)
+        Task {
+            do {
+                try await run(release)
+            } catch {
+                Log.app.error("One-click update failed: \(error.localizedDescription, privacy: .public) — opening the installer")
+                #if DEBUG
+                // Test runs report the failure instead of opening Terminal.
+                if ProcessInfo.processInfo.environment["UFLOW_NO_FALLBACK"] != nil {
+                    phase = .failed(error.localizedDescription)
+                    return
+                }
+                #endif
+                phase = .failed("Couldn't update in place, so the installer opened in Terminal.")
+                UpdateInstaller.install(fallback: release.page)
+            }
+        }
+    }
+
+    private struct UpdateError: LocalizedError {
+        let errorDescription: String?
+        init(_ text: String) { errorDescription = text }
+    }
+
+    private func run(_ release: UpdateChecker.Release) async throws {
+        let version = release.version
+        let base = "\(Self.repo)/v\(version)/"
+        let dmgName = "UFlow-\(version).dmg"
+        let fm = FileManager.default
+        let work = fm.temporaryDirectory.appendingPathComponent("UFlowUpdate-\(UUID().uuidString)")
+        try fm.createDirectory(at: work, withIntermediateDirectories: true)
+
+        // 1. The published checksum.
+        let (sumsData, _) = try await URLSession.shared.data(from: URL(string: base + "SHA256SUMS")!)
+        guard let expected = String(decoding: sumsData, as: UTF8.self)
+            .split(separator: "\n").first(where: { $0.hasSuffix(dmgName) })?
+            .split(separator: " ").first.map(String.init) else { throw UpdateError("no checksum published") }
+
+        // 2. The disk image, with progress.
+        let dmg = try await UpdateDownload { [weak self] f in
+            Task { @MainActor in if case .downloading = self?.phase { self?.phase = .downloading(f) } }
+        }.run(URL(string: base + dmgName)!, to: work.appendingPathComponent(dmgName))
+        guard try WhisperEngine.sha256(of: dmg) == expected else { throw UpdateError("checksum mismatch") }
+        phase = .installing
+
+        // 3. Copy the app out of the image.
+        let mount = work.appendingPathComponent("mnt")
+        try fm.createDirectory(at: mount, withIntermediateDirectories: true)
+        try Self.shell("/usr/bin/hdiutil", ["attach", dmg.path, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount.path])
+        let staged = work.appendingPathComponent("UFlow.app")
+        defer { _ = try? Self.shell("/usr/bin/hdiutil", ["detach", mount.path, "-force"]) }
+        try Self.shell("/usr/bin/ditto", [mount.appendingPathComponent("UFlow.app").path, staged.path])
+
+        // 4. Same publisher as this copy, and the version we expect.
+        let me = Bundle.main.bundleURL
+        let requirement = try Self.shell("/usr/bin/codesign", ["-d", "-r-", me.path])
+            .split(separator: "\n")
+            .map { $0.hasPrefix("# ") ? $0.dropFirst(2) : $0 } // ad-hoc copies print it as a comment
+            .first(where: { $0.hasPrefix("designated => ") })
+            .map { String($0.dropFirst("designated => ".count)) }
+        guard let requirement else { throw UpdateError("this copy isn't signed") }
+        try Self.shell("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=\(requirement)", staged.path])
+        let stagedVersion = Bundle(url: staged)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+        guard stagedVersion == version else { throw UpdateError("unexpected version \(stagedVersion ?? "?")") }
+
+        // 5. Swap after this process exits, then reopen. If the copy fails,
+        //    the old app is put back and reopened.
+        guard fm.isWritableFile(atPath: me.deletingLastPathComponent().path) else {
+            throw UpdateError("no permission to replace \(me.path)")
+        }
+        let old = work.appendingPathComponent("UFlow-old.app")
+        let script = work.appendingPathComponent("swap.sh")
+        let q = { (url: URL) in "'" + url.path.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        try """
+        #!/bin/sh
+        while kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null; do sleep 0.2; done
+        if mv \(q(me)) \(q(old)) && ditto \(q(staged)) \(q(me)); then
+            xattr -dr com.apple.quarantine \(q(me)) 2>/dev/null
+            open \(q(me))
+            rm -rf \(q(work))
+        else
+            rm -rf \(q(me)); mv \(q(old)) \(q(me)) 2>/dev/null; open \(q(me))
+        fi
+        """.write(to: script, atomically: true, encoding: .utf8)
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath: "/bin/sh")
+        helper.arguments = [script.path]
+        try helper.run()
+        Log.app.info("Update \(version, privacy: .public) staged — quitting to install")
+        NSApp.terminate(nil)
+    }
+
+    /// Runs a tool; returns its stdout and stderr together (codesign prints
+    /// the requirement on one and its notes on the other).
+    @discardableResult
+    private static func shell(_ tool: String, _ args: [String]) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: tool)
+        process.arguments = args
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError("\((tool as NSString).lastPathComponent) failed (\(process.terminationStatus))")
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// A file download with progress, for the update .dmg.
+private final class UpdateDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let progress: @Sendable (Double) -> Void
+    private var continuation: CheckedContinuation<URL, Error>?
+    private var destination: URL?
+
+    init(progress: @escaping @Sendable (Double) -> Void) { self.progress = progress }
+
+    func run(_ url: URL, to destination: URL) async throws -> URL {
+        self.destination = destination
+        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+            session.downloadTask(with: url).resume()
+        }
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        progress(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+    }
+
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        do {
+            if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                throw URLError(.badServerResponse)
+            }
+            guard let destination else { throw URLError(.cannotCreateFile) }
+            try FileManager.default.moveItem(at: location, to: destination)
+            continuation?.resume(returning: destination)
+        } catch {
+            continuation?.resume(throwing: error)
+        }
+        continuation = nil
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let error else { return }
+        continuation?.resume(throwing: error)
+        continuation = nil
     }
 }
