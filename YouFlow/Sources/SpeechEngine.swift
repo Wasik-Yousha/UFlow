@@ -173,6 +173,7 @@ enum SpeechEngineError: LocalizedError {
     case notPrepared
     case sessionAlreadyActive
     case microphoneFormatUnavailable
+    case noMicrophone
     case audioStartFailed(String)
     case analysisFailed(String)
     case speechPermissionDenied
@@ -186,7 +187,10 @@ enum SpeechEngineError: LocalizedError {
         case .assetsUnsupported: return "Required speech assets cannot be installed on this device."
         case .notPrepared: return "Speech engine is not prepared yet."
         case .sessionAlreadyActive: return "A dictation session is already running."
-        case .microphoneFormatUnavailable: return "Microphone input format is unavailable."
+        case .microphoneFormatUnavailable:
+            return "The microphone isn't responding. Unplug it and plug it back in, or pick another one in System Settings → Sound → Input."
+        case .noMicrophone:
+            return "No microphone connected. Mac mini, Mac Studio and Mac Pro have no built-in mic: plug in a USB mic or headset, or connect AirPods, then try again."
         case .audioStartFailed(let detail): return "Could not start audio capture: \(detail)"
         case .analysisFailed(let detail): return "Transcription failed: \(detail)"
         case .unreadableFile(let name):
@@ -1439,6 +1443,37 @@ actor SpeechEngine {
 
 // MARK: - Audio tap helpers
 
+/// The system's default input device, as CoreAudio sees it.
+enum AudioInput {
+    /// The default input's name, or nil when the Mac has no microphone at all
+    /// (a Mac mini, Mac Studio or Mac Pro with nothing plugged in).
+    static func current() -> String? {
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &device) == noErr,
+              device != kAudioObjectUnknown else { return nil }
+
+        // A device with no input streams can't record, whatever it's called.
+        address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                             mScope: kAudioObjectPropertyScopeInput,
+                                             mElement: kAudioObjectPropertyElementMain)
+        size = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+
+        address = AudioObjectPropertyAddress(mSelector: kAudioObjectPropertyName,
+                                             mScope: kAudioObjectPropertyScopeGlobal,
+                                             mElement: kAudioObjectPropertyElementMain)
+        var name: Unmanaged<CFString>?
+        size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &name) == noErr,
+              let name else { return "Microphone" }
+        return name.takeRetainedValue() as String
+    }
+}
+
 /// The microphone for one recording, startable before the recording exists.
 ///
 /// Holding Fn alone waits `HotkeyManager.holdDelay` (300 ms) to tell a hold
@@ -1477,10 +1512,15 @@ final class MicCapture: @unchecked Sendable {
     private static let maxPendingSeconds = 4.0
 
     init() throws {
+        // A Mac mini, Mac Studio or Mac Pro has no built-in mic. With nothing
+        // plugged in the engine's input reports a 0 Hz format, which used to
+        // surface as the cryptic "input format is unavailable".
+        guard AudioInput.current() != nil else { throw SpeechEngineError.noMicrophone }
         let input = engine.inputNode
         format = input.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
-            throw SpeechEngineError.microphoneFormatUnavailable
+            throw AudioInput.current() == nil ? SpeechEngineError.noMicrophone
+                                              : SpeechEngineError.microphoneFormatUnavailable
         }
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.receive(buffer)

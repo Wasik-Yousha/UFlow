@@ -141,6 +141,17 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
         }
+        // A Mac mini has no built-in mic: say so here, not only after a
+        // failed dictation.
+        let inputName = AudioInput.current()
+        let input = NSMenuItem(title: inputName.map { "Input: \($0)" } ?? "No microphone connected",
+                               action: inputName == nil ? #selector(soundSettingsClicked) : nil, keyEquivalent: "")
+        input.target = self
+        input.isEnabled = inputName == nil
+        if inputName == nil {
+            input.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil)
+        }
+        menu.addItem(input)
 
         menu.addItem(.separator())
 
@@ -178,10 +189,20 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         provider?.transcribeFileRequested()
     }
 
-    /// The release page: notes, the .dmg, and the one-line installer.
+    /// Installs the update with the one-line installer, in a Terminal window
+    /// the person can watch. A .dmg downloaded in a browser carries a
+    /// quarantine flag, and Gatekeeper then refuses UFlow ("UFlow Not
+    /// Opened") because it isn't notarized; curl sets no such flag. Falls
+    /// back to the release page if Terminal can't be opened.
     @objc private func updateClicked(_ sender: NSMenuItem) {
         guard let page = sender.representedObject as? URL else { return }
-        NSWorkspace.shared.open(page)
+        if !UpdateInstaller.runInTerminal() { NSWorkspace.shared.open(page) }
+    }
+
+    @objc private func soundSettingsClicked() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func openWindowClicked() {
@@ -245,5 +266,25 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     @objc private func quitClicked() {
         Log.app.info("Quit requested from status menu")
         NSApp.terminate(nil)
+    }
+}
+
+/// Runs scripts/install.sh from GitHub in Terminal: it quits this copy,
+/// installs the latest release to /Applications and opens it again.
+enum UpdateInstaller {
+    static let command = "curl -fsSL https://raw.githubusercontent.com/Wasik-Yousha/UFlow/main/scripts/install.sh | bash"
+
+    static func runInTerminal() -> Bool {
+        let script = FileManager.default.temporaryDirectory.appendingPathComponent("Update UFlow.command")
+        let body = "#!/bin/bash\nclear\necho 'Updating UFlow...'\n\(command)\necho\necho 'Done. You can close this window.'\n"
+        do {
+            try body.write(to: script, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
+        } catch {
+            return false
+        }
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") else { return false }
+        NSWorkspace.shared.open([script], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration())
+        return true
     }
 }

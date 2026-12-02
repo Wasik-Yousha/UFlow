@@ -353,19 +353,57 @@ final class WhisperEngine: BanglaRecognizer, @unchecked Sendable {
 
 /// One file download with progress. URLSession's async `download` reports no
 /// progress, so this is the delegate form wrapped in a continuation.
+///
+/// Survives a bad connection: the Bangla encoder alone is 800 MB, and a single
+/// stall (no data for `stallTimeout`) used to throw the whole download away,
+/// so on a slow or flaky line it never finished. A failed attempt now resumes
+/// from where it stopped, up to `maxAttempts` times.
 private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let progress: (@Sendable (Double) -> Void)?
     private var continuation: CheckedContinuation<URL, Error>?
+    private var resumeData: Data?
+
+    private static let maxAttempts = 8
+    private static let stallTimeout: TimeInterval = 60
 
     init(progress: (@Sendable (Double) -> Void)?) { self.progress = progress }
 
     func run(_ url: URL) async throws -> URL {
-        let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+        var attempt = 1
+        while true {
+            do {
+                return try await once(url)
+            } catch {
+                let resumable = resumeData != nil
+                guard attempt < Self.maxAttempts, !(error is CancellationError), Self.isTransient(error) else { throw error }
+                Log.speech.warning("Model download interrupted (attempt \(attempt, privacy: .public)): \(error.localizedDescription, privacy: .public) — \(resumable ? "resuming" : "retrying", privacy: .public)")
+                try await Task.sleep(for: .seconds(min(2 * attempt, 15)))
+                attempt += 1
+            }
+        }
+    }
+
+    private func once(_ url: URL) async throws -> URL {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = Self.stallTimeout
+        config.timeoutIntervalForResource = 6 * 60 * 60
+        config.waitsForConnectivity = true
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         return try await withCheckedThrowingContinuation { continuation in
             self.continuation = continuation
-            session.downloadTask(with: url).resume()
+            let task = resumeData.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: url)
+            resumeData = nil
+            task.resume()
         }
+    }
+
+    /// Network trouble worth another try; a bad HTTP status or a full disk is not.
+    private static func isTransient(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == NSURLErrorDomain else { return false }
+        return ![NSURLErrorCancelled, NSURLErrorBadURL, NSURLErrorUnsupportedURL,
+                 NSURLErrorCannotCreateFile, NSURLErrorCannotWriteToFile].contains(error.code)
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData _: Int64,
@@ -379,7 +417,7 @@ private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchec
         let kept = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         do {
             if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                throw SpeechEngineError.analysisFailed("Whisper model download failed (HTTP \(http.statusCode))")
+                throw SpeechEngineError.analysisFailed("Model download failed (HTTP \(http.statusCode))")
             }
             try FileManager.default.moveItem(at: location, to: kept)
             continuation?.resume(returning: kept)
@@ -391,6 +429,7 @@ private final class ModelDownload: NSObject, URLSessionDownloadDelegate, @unchec
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let error else { return }
+        resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
         continuation?.resume(throwing: error)
         continuation = nil
     }
